@@ -90,6 +90,32 @@ small,.muted{color:#50686b}.notice{color:#873000}.error{color:#9c2830}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:5px 18px}dd{margin:0;overflow-wrap:anywhere}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px}
 .stack{display:grid;gap:10px}.count{white-space:nowrap}.login{max-width:380px;margin:12vh auto}
+.mobile-only{display:none}
+@media(max-width:800px){
+  body{padding:14px 12px 36px;overflow-wrap:anywhere}
+  h1{font-size:22px}header{margin-bottom:12px}
+  section,details,form.panel{padding:12px}
+  input,select,textarea,button{min-height:44px;font-size:16px;min-width:0}
+  .filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .filters a{padding:10px}.filters label,.grid label{min-width:0}
+  dl{grid-template-columns:max-content minmax(0,1fr);gap:5px 12px}
+  .mobile-only{display:block}.desktop-list{display:none}
+  .tablewrap table,.tablewrap tbody,.tablewrap tr{display:block}
+  .tablewrap thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .tablewrap tr{padding:8px 0;border-top:1px solid #cedbd7}
+  .tablewrap td{display:grid;grid-template-columns:5em minmax(0,1fr);gap:10px;
+    border:0;padding:3px 0;max-width:none}
+  .tablewrap td::before{content:attr(data-label);color:#50686b}
+  .bug-card{padding:14px 0;border-top:1px solid #cedbd7}
+  .bug-card:first-child{margin-top:10px}
+  .bug-card h3{font-size:17px;line-height:1.45;margin:6px 0}
+  .bug-card h3 a{color:inherit;text-decoration:none;display:block}
+  .bug-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .bug-meta span{font-size:13px;padding:2px 8px;border-radius:4px;background:#edf4f0}
+  .bug-card details{border:0;margin:0;padding:0}
+  .bug-card summary{color:#006957;font-size:14px;padding:10px 0}
+  .bug-card dl{margin:0}
+}
 """
 
 
@@ -159,8 +185,20 @@ def field(name, label, value="", options=None, empty=None, required=False):
 
 def table(headers, rows):
     return ('<div class="tablewrap"><table><thead><tr>' + ''.join(f'<th>{e(h)}</th>' for h in headers)
-            + '</tr></thead><tbody>' + ''.join('<tr>' + ''.join(f'<td>{cell}</td>' for cell in row)
+            + '</tr></thead><tbody>' + ''.join('<tr>' + ''.join(f'<td data-label="{e(label)}">{cell}</td>' for label, cell in zip(headers, row))
                                               + '</tr>' for row in rows) + '</tbody></table></div>')
+
+
+def mobile_bug_card(row):
+    link = f'/bugs/{e(row["id"])}'
+    return (f'<article class="bug-card"><div class="bug-meta">{board_link(row["id"])}'
+            f'<span>{e(row["priority"])}</span><span>{e(row["status"])}</span></div>'
+            f'<h3><a href="{link}">{e(row["title"])}</a></h3>'
+            f'<small>{e(row["channels"])} · {e(row["reports"])} 份报告</small>'
+            '<details><summary>查看报错与版本</summary>' + labeled([
+                ("代表报错", row["message"]), ("模块", row["module"]), ("版本", row["versions"]),
+                ("玩家", row["players"]), ("会话", row["sessions"]), ("首次发生", row["first_seen"]),
+                ("最近发生", row["last_seen"])]) + '</details></article>')
 
 
 def board_link(ident):
@@ -203,6 +241,7 @@ def index_page(db, query, csrf):
     last_success = e(ingest.get("last_success") or "尚无记录")
     issue = f'<span class="notice">{e(ingest.get("error"))}</span>' if ingest.get("error") else ""
     content = header("Router Bug 看板", csrf)
+    content += '<nav class="mobile-only"><a href="#bug-list">跳到 Bug 列表</a></nav>'
     content += f'<section><h2>公开版本与采集</h2><p>最近成功采集 {last_success} · {summary} {issue}</p>'
     if ingest.get('coverage'):
         content += f'<p class="muted">{e(ingest["coverage"])}</p>'
@@ -224,9 +263,10 @@ def index_page(db, query, csrf):
                      e(row["message"]), e(row["channels"]), e(row["versions"]),
                      e(row["players"]), e(row["sessions"]), e(row["reports"]),
                      e(row["first_seen"]), e(row["last_seen"])])
-    content += '<section><h2>Bug 列表</h2>' + pages
+    content += '<section id="bug-list"><h2>Bug 列表</h2>' + pages
     if records:
-        content += table(("Bug","优先级","状态","模块","代表报错","渠道","版本","玩家","会话","报告","首次发生","最近发生"), rows)
+        content += '<div class="mobile-only">' + "".join(mobile_bug_card(row) for row in records[area]) + "</div>"
+        content += '<div class="desktop-list">' + table(("Bug","优先级","状态","模块","代表报错","渠道","版本","玩家","会话","报告","首次发生","最近发生"), rows) + "</div>"
     else:
         content += "<p>当前范围没有匹配的 Bug。</p>"
     return page("Bug 列表", content + "</section>")
