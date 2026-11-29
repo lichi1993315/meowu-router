@@ -78,7 +78,7 @@ class Client:
             params['filter'] = 'CurrentValue.[Bug编号]=' + json.dumps(bug_id)
         while True:
             data = self.api('GET', self.path, params=params)['data']
-            yield from data.get('items', [])
+            yield from (data.get('items') or [])
             if not data.get('has_more'):
                 return
             cursor = data.get('page_token')

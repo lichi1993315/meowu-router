@@ -88,3 +88,11 @@ def test_duplicate_remote_key_blocks_second_copy(tmp_path):
         mirror.sync(db, api)
     assert len(api.rows) == 2 and mirror.status(db)['pending'] == 1
     db.close()
+
+
+def test_empty_production_base_returns_null_items():
+    import bug_feishu
+    from unittest.mock import patch
+    client = bug_feishu.Client('base', 'table')
+    with patch.object(client, 'api', return_value={'data': {'items': None, 'has_more': False}}):
+        assert list(client.records()) == []
