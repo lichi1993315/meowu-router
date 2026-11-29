@@ -137,6 +137,8 @@ def prepare(record, source, key, versions):
     vendor = best_http_diagnostic(message)
     if vendor:
         message, stack, vendor_module = vendor
+    if store.is_filtered_diagnostic(message):
+        return None
     frames = [LOCATION.sub('',line).strip() for line in stack.splitlines() if FRAME.match(line)]
     business = [line for line in frames if not re.match(r'^(at\s+)?(?:System|UnityEngine|Unity\.Collections)\.',line)]
     sig_frames = (business or frames)[:3]
@@ -160,7 +162,7 @@ def prepare(record, source, key, versions):
     if not sig_frames and resource:
         signature = [classification,exception.group(1) if exception else normal,resource]
     elif not sig_frames and not (
-            vendor and ('Header Frames' in message or "Ping ACK isn't received" in message)
+            vendor and 'Header Frames' in message
             or re.fullmatch(r"Skin can't found: [\w.-]{1,120}",message)):
         signature.append(source_key)
     fingerprint = digest(*signature)

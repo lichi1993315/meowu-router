@@ -118,11 +118,11 @@ def field_value(value):
 
 def status(db):
     state = bug_store.state(db, 'feishu', {})
-    pending = db.execute('SELECT count(*) FROM bugs').fetchone()[0]
+    pending = db.execute('SELECT count(*) FROM board_bugs').fetchone()[0]
     if state.get('destination') and db.execute(
         "SELECT 1 FROM sqlite_master WHERE name='bug_feishu_map' AND type='table'"
     ).fetchone():
-        pending = db.execute("""SELECT count(*) FROM bugs b LEFT JOIN bug_feishu_map m
+        pending = db.execute("""SELECT count(*) FROM board_bugs b LEFT JOIN bug_feishu_map m
             ON b.id=m.bug_id AND m.destination=? WHERE m.revision IS NULL OR m.revision!=b.revision""",
                              (state['destination'],)).fetchone()[0]
     return {**state, 'url': state.get('url') or os.getenv('BUG_FEISHU_URL', ''), 'pending': pending}
@@ -141,7 +141,7 @@ def sync(db, client, board=DEFAULT_BOARD, audit=False):
     state.update(destination=client.destination, url=client.url)
     with db:
         bug_store.set_state(db, 'feishu', state)
-    jobs = db.execute("""SELECT b.id FROM bugs b LEFT JOIN bug_feishu_map m
+    jobs = db.execute("""SELECT b.id FROM board_bugs b LEFT JOIN bug_feishu_map m
         ON b.id=m.bug_id AND m.destination=? WHERE ? OR m.revision IS NULL OR m.revision!=b.revision
         ORDER BY b.id""", (client.destination, int(audit))).fetchall()
     if not jobs and not audit:

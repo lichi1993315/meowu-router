@@ -193,6 +193,30 @@ def test_clipped_vendor_diagnostics_remove_wire_payload_and_keep_operation(tmp_p
     diagnostic(logs,rows)
     ingest.run(db,logs,rel)
     groups=store.list_bugs(db)
-    assert sorted(g['reports'] for g in groups)==[2,2]
+    assert [(g['module'], g['reports']) for g in groups] == [('HTTP2Stream', 2)]
     for group in groups:
         assert 'PRIVATE_BYTES' not in json.dumps(store.get_bug(db,group['id']))
+
+def test_historical_ping_ack_excluded_from_board_and_counts(tmp_path):
+    db, logs, releases = setup(tmp_path)
+    item = ingest.prepare(record('old'), 'diagnostic', 'old', {ingest.version_key(V1): ('taptap', V1)})
+    item['message'] = item['title'] = "HTTP2ContentConsumer: Ping ACK isn't received in time!"
+    item['fingerprint'] = 'historical-ping-ack'
+    with db:
+        store.add_sample(db, item)
+    diagnostic(logs, [record('other')])
+    ingest.run(db, logs, releases)
+    assert not store.get_bug(db, 'BUG-000001')
+    assert len(store.list_bugs(db, latest=True)) == 1
+    assert next(r for r in store.health(db)['releases'] if r['channel'] == 'taptap')['reports'] == 1
+
+
+def test_other_http2_consumer_error_remains_actionable(tmp_path):
+    db, logs, releases = setup(tmp_path)
+    row = record('gzip')
+    row['payload']['error_message'] = json.dumps(
+        {'tid': 1, 'div': 'HTTP2ContentConsumer', 'ex': [{'msg': 'Bad GZIP header.'}]},
+        separators=(',', ':'))
+    diagnostic(logs, [row])
+    assert ingest.run(db, logs, releases)['status'] == 'ok'
+    assert [r['message'] for r in store.list_bugs(db)] == ['HTTP2ContentConsumer: Bad GZIP header.']

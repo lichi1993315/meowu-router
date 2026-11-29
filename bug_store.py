@@ -52,6 +52,13 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
 
+def is_filtered_diagnostic(message):
+    return message.strip().rstrip('!.').casefold() in {
+        "http2contentconsumer: ping ack isn't received in time",
+        "ping ack isn't received in time",
+    }
+
+
 def connect(path=None):
     db = sqlite3.connect(path or os.getenv('BUG_DB_PATH', '/app/data/router_bugs.sqlite3'), timeout=20)
     db.row_factory = sqlite3.Row
@@ -59,6 +66,15 @@ def connect(path=None):
     db.execute('PRAGMA journal_mode=WAL')
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bug_file_checkpoints'").fetchone():
         db.executescript(SCHEMA)
+    # Apply current triage policy to historical imports without erasing their audit trail.
+    db.create_function('filtered_diagnostic', 1, is_filtered_diagnostic, deterministic=True)
+    db.executescript("""
+        CREATE TEMP VIEW board_samples AS
+            SELECT * FROM bug_samples WHERE NOT filtered_diagnostic(message);
+        CREATE TEMP VIEW board_bugs AS
+            SELECT * FROM bugs b WHERE NOT filtered_diagnostic(b.message)
+                OR EXISTS (SELECT 1 FROM board_samples s WHERE s.bug_id=b.id);
+    """)
     return db
 
 
@@ -113,7 +129,7 @@ SUMMARY = """SELECT b.*, count(s.key) reports,count(DISTINCT nullif(s.player,'')
     coalesce(min(nullif(coalesce(nullif(s.occurred,''),s.received),'')),'') first_seen,
     coalesce(max(nullif(coalesce(nullif(s.occurred,''),s.received),'')),'') last_seen,
     coalesce(group_concat(DISTINCT s.channel),'') channels, coalesce(group_concat(DISTINCT s.version),'') versions
-    FROM bugs b LEFT JOIN bug_samples s ON s.bug_id=b.id"""
+    FROM board_bugs b LEFT JOIN board_samples s ON s.bug_id=b.id"""
 
 
 def list_bugs(db, **filters):
@@ -143,7 +159,7 @@ def get_bug(db, bug_id):
         return None
     bug = rows[0]
     bug['samples'] = []
-    for row in db.execute('SELECT * FROM bug_samples WHERE bug_id=? ORDER BY received DESC,key', (bug_id,)):
+    for row in db.execute('SELECT * FROM board_samples WHERE bug_id=? ORDER BY received DESC,key', (bug_id,)):
         sample = dict(row)
         sample['context'] = json.loads(sample['context'])
         bug['samples'].append(sample)
@@ -155,7 +171,7 @@ def get_bug(db, bug_id):
 def health(db):
     releases = []
     for channel in CHANNELS:
-        row = db.execute("""SELECT r.*, (SELECT count(*) FROM bug_samples s WHERE s.version=r.version
+        row = db.execute("""SELECT r.*, (SELECT count(*) FROM board_samples s WHERE s.version=r.version
             AND s.channel=r.channel) reports FROM bug_releases r WHERE channel=?""", (channel,)).fetchone()
         releases.append(dict(row) if row else dict(channel=channel, version='', confirmed=False, checked_at='',
                                                   evidence='尚未确认', reports=0))
