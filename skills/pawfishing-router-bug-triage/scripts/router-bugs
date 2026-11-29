@@ -3,15 +3,15 @@ set -euo pipefail
 case "${1:-}" in
   refresh)
     systemctl --user start paw-router-bug-versions.service
-    exec ssh -o BatchMode=yes paw-router-analytics 'cd /root/develop/router && docker compose -f docker-compose.monitoring.yml run --rm -T --no-deps bug-ingest python bug_ingest.py'
+    exec ssh -o BatchMode=yes -o ConnectionAttempts=3 -o ConnectTimeout=8 paw-router-analytics 'cd /root/develop/router && docker compose -f docker-compose.monitoring.yml run --rm -T --no-deps bug-ingest python bug_ingest.py'
     ;;
   versions)
     dir=$(cd -- "$(dirname -- "$0")" && pwd)
-    python3 "$dir/public_versions.py" | ssh -o BatchMode=yes -o ConnectTimeout=10 paw-router-analytics 'cd /root/develop/router && t=$(mktemp data/bug_versions.XXXXXX) && trap '\''rm -f "$t"'\'' EXIT && cat > "$t" && python3 -c '\''import json,sys; assert len(json.load(open(sys.argv[1])))==4'\'' "$t" && chmod 644 "$t" && mv "$t" data/bug_public_versions.json'
+    python3 "$dir/public_versions.py" | ssh -o BatchMode=yes -o ConnectionAttempts=3 -o ConnectTimeout=8 paw-router-analytics 'cd /root/develop/router && t=$(mktemp data/bug_versions.XXXXXX) && trap '\''rm -f "$t"'\'' EXIT && cat > "$t" && python3 -c '\''import json,sys; assert len(json.load(open(sys.argv[1])))==4'\'' "$t" && chmod 644 "$t" && mv "$t" data/bug_public_versions.json'
     ;;
   list|get|update|health)
     # The action is an enumerated command. Player input and full field values only travel over stdin.
-    exec ssh -o BatchMode=yes paw-router-analytics "cd /root/develop/router && docker compose -f docker-compose.monitoring.yml run --rm -T --no-deps bug-ingest python bug_tasks.py $1"
+    exec ssh -o BatchMode=yes -o ConnectionAttempts=3 -o ConnectTimeout=8 paw-router-analytics "cd /root/develop/router && docker compose -f docker-compose.monitoring.yml run --rm -T --no-deps bug-ingest python bug_tasks.py $1"
     ;;
   *) echo "Usage: router-bugs {refresh|versions|list|get|update|health}" >&2; exit 2;;
 esac
