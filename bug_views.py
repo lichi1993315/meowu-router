@@ -1,4 +1,5 @@
 """Authenticated HTML interface for the PawFishing Router bug workflow."""
+import base64
 import hashlib
 import hmac
 import json
@@ -8,6 +9,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from html import escape
 from http.cookies import SimpleCookie, CookieError
 from pathlib import Path
@@ -22,6 +24,9 @@ MAX_AGE = 8 * 3600
 BUG_PATH = re.compile(r"/bugs/(BUG-[0-9]{1,16})")
 STATES = bug_store.STATUSES
 PRIORITIES = bug_store.PRIORITIES
+BEIJING = timezone(timedelta(hours=8))
+REFRESH_SECONDS = 60
+BOARD_POLICY = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 
 
 def credentials():
@@ -73,6 +78,48 @@ def e(value):
     return escape(str(value) if value is not None else "", quote=True)
 
 
+def beijing_time(value):
+    if not value:
+        return "—"
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp.astimezone(BEIJING).replace(tzinfo=None).isoformat(sep=" ", timespec="seconds")
+    except (ValueError, OverflowError):
+        return "—"
+
+
+INDEX_REFRESH = """(() => {
+  const selectors = ["#bug-ingest", "#bug-sync", "#bug-list"];
+  async function refresh() {
+    try {
+      if (document.hidden) return;
+      const response = await fetch(location.pathname + location.search, { redirect: "error" });
+      if (!response.ok || document.hidden) return;
+      const updated = new DOMParser().parseFromString(await response.text(), "text/html");
+      for (const selector of selectors) {
+        const current = document.querySelector(selector);
+        const next = updated.querySelector(selector);
+        if (!next || current.querySelector(":focus-visible")) continue;
+        const openCards = new Set(Array.from(current.querySelectorAll("[data-bug] details[open]"),
+          details => details.closest("[data-bug]").dataset.bug));
+        for (const details of next.querySelectorAll("[data-bug] details")) {
+          details.open = openCards.has(details.closest("[data-bug]").dataset.bug);
+        }
+        if (!current.isEqualNode(next)) current.replaceWith(next);
+      }
+    } catch {
+      // Keep the current list if the network fails or the session expires.
+    } finally {
+      setTimeout(refresh, %d);
+    }
+  }
+  setTimeout(refresh, %d);
+})();""" % (REFRESH_SECONDS * 1000, REFRESH_SECONDS * 1000)
+INDEX_SCRIPT_HASH = base64.b64encode(hashlib.sha256(INDEX_REFRESH.encode()).digest()).decode()
+
+
 STYLE = """
 *{box-sizing:border-box}
 :root{font:15px/1.5 'Source Sans 3',system-ui,sans-serif;color:#192e36;background:#f5f7f7}
@@ -119,11 +166,15 @@ dl{display:grid;grid-template-columns:max-content 1fr;gap:5px 18px}dd{margin:0;o
 """
 
 
-def page(title, content, status=200):
+def page(title, content, status=200, *, auto_refresh=False):
+    policy = BOARD_POLICY
+    if auto_refresh:
+        content += f"<script>{INDEX_REFRESH}</script>"
+        policy += f"; script-src 'sha256-{INDEX_SCRIPT_HASH}'; connect-src 'self'"
     body = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{e(title)} · Router</title>
 <style>{STYLE}</style></head><body>{content}</body></html>"""
-    return status, body.encode("utf-8"), {}
+    return status, body.encode("utf-8"), {"Content-Security-Policy": policy}
 
 
 def redirect(url, cookie=None):
@@ -144,7 +195,8 @@ def send(handler, response):
     handler.send_header("Cache-Control", "no-store")
     handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("Referrer-Policy", "no-referrer")
-    handler.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+    if "Content-Security-Policy" not in headers:
+        handler.send_header("Content-Security-Policy", BOARD_POLICY)
     handler.end_headers()
     handler.wfile.write(body)
 
@@ -191,14 +243,14 @@ def table(headers, rows):
 
 def mobile_bug_card(row):
     link = f'/bugs/{e(row["id"])}'
-    return (f'<article class="bug-card"><div class="bug-meta">{board_link(row["id"])}'
+    return (f'<article class="bug-card" data-bug="{e(row["id"])}"><div class="bug-meta">{board_link(row["id"])}'
             f'<span>{e(row["priority"])}</span><span>{e(row["status"])}</span></div>'
             f'<h3><a href="{link}">{e(row["title"])}</a></h3>'
             f'<small>{e(row["channels"])} · {e(row["reports"])} 份报告</small>'
             '<details><summary>查看报错与版本</summary>' + labeled([
                 ("代表报错", row["message"]), ("模块", row["module"]), ("版本", row["versions"]),
-                ("玩家", row["players"]), ("会话", row["sessions"]), ("首次发生", row["first_seen"]),
-                ("最近发生", row["last_seen"])]) + '</details></article>')
+                ("玩家", row["players"]), ("会话", row["sessions"]), ("首次发生（北京时间）", beijing_time(row["first_seen"])),
+                ("最近发生（北京时间）", beijing_time(row["last_seen"]))]) + '</details></article>')
 
 
 def board_link(ident):
@@ -242,7 +294,7 @@ def index_page(db, query, csrf):
     issue = f'<span class="notice">{e(ingest.get("error"))}</span>' if ingest.get("error") else ""
     content = header("Router Bug 看板", csrf)
     content += '<nav class="mobile-only"><a href="#bug-list">跳到 Bug 列表</a></nav>'
-    content += f'<section><h2>公开版本与采集</h2><p>最近成功采集 {last_success} · {summary} {issue}</p>'
+    content += f'<section id="bug-ingest"><h2>公开版本与采集</h2><p>最近成功采集 {last_success} · {summary} {issue}</p>'
     if ingest.get('coverage'):
         content += f'<p class="muted">{e(ingest["coverage"])}</p>'
     content += table(("渠道", "公开包", "确认状态", "确认依据", "核对时间", "报告数"), release_rows) + "</section>"
@@ -262,14 +314,14 @@ def index_page(db, query, csrf):
         rows.append([title, e(row["priority"]), e(row["status"]), e(row["module"]),
                      e(row["message"]), e(row["channels"]), e(row["versions"]),
                      e(row["players"]), e(row["sessions"]), e(row["reports"]),
-                     e(row["first_seen"]), e(row["last_seen"])])
-    content += '<section id="bug-list"><h2>Bug 列表</h2>' + pages
+                     beijing_time(row["first_seen"]), beijing_time(row["last_seen"])])
+    content += f'<section id="bug-list"><h2>Bug 列表</h2><p class="muted">每 {REFRESH_SECONDS} 秒自动刷新</p>' + pages
     if records:
         content += '<div class="mobile-only">' + "".join(mobile_bug_card(row) for row in records[area]) + "</div>"
-        content += '<div class="desktop-list">' + table(("Bug","优先级","状态","模块","代表报错","渠道","版本","玩家","会话","报告","首次发生","最近发生"), rows) + "</div>"
+        content += '<div class="desktop-list">' + table(("Bug","优先级","状态","模块","代表报错","渠道","版本","玩家","会话","报告","首次发生（北京时间）","最近发生（北京时间）"), rows) + "</div>"
     else:
         content += "<p>当前范围没有匹配的 Bug。</p>"
-    return page("Bug 列表", content + "</section>")
+    return page("Bug 列表", content + "</section>", auto_refresh=True)
 
 
 def sync_summary(sync):
@@ -282,7 +334,7 @@ def sync_summary(sync):
     last_success = e(sync.get("last_success") or "尚无记录")
     pending = e(sync.get("pending", "未知"))
     error = f'<p class="notice">{e(sync["last_error"])}</p>' if sync.get("last_error") else ""
-    return f'<section><h2>飞书同步</h2><nav>最近成功 {last_success} · 待同步 {pending} {link}</nav>{error}</section>'
+    return f'<section id="bug-sync"><h2>飞书同步</h2><nav>最近成功 {last_success} · 待同步 {pending} {link}</nav>{error}</section>'
 
 
 def labeled(items):
@@ -336,7 +388,8 @@ def detail_page(row, query, csrf):
     html += labeled([("状态",row["status"]), ("优先级",row["priority"]), ("模块",row["module"]),
                      ("代表报错",row["message"]), ("渠道",row["channels"]), ("受影响版本",row["versions"]),
                      ("玩家数",row["players"]), ("匿名报告",row["anonymous"]), ("会话数",row["sessions"]),
-                     ("报告数",row["reports"]), ("首次发生",row["first_seen"]), ("最近发生",row["last_seen"])])
+                     ("报告数",row["reports"]), ("首次发生（北京时间）",beijing_time(row["first_seen"])),
+                     ("最近发生（北京时间）",beijing_time(row["last_seen"]))])
     html += '</section><section><h2>研判与修复</h2>'
     html += labeled([(label,row.get(key)) for key,label in EDIT_FIELDS if key not in {"title","module","priority"}])
     html += workflow_forms(row, csrf) + '</section><section><h2>报告样本</h2>'

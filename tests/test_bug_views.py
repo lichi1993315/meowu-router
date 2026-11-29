@@ -55,7 +55,8 @@ def test_private_deep_link_and_open_redirect(board, monkeypatch):
         status, headers, _ = board(path, cookie=developer_admin.AUTH_COOKIE_NAME+"="+
                                   developer_admin.build_auth_cookie(developer_admin.ADMIN_USERNAME))
         assert status == 303 and headers["Location"] == "/bugs/login?" + urlencode({"next":path})
-    assert board("/bugs/login", {"username":"tester","password":"invalid"})[0] == 401
+    status, headers, body = board("/bugs/login", {"username":"tester","password":"invalid"})
+    assert status == 401 and "<script>" not in body and "script-src" not in headers["Content-Security-Policy"]
     cookie, _ = login(board)
     for value in ["https://other.example", "//other.example", "/bugs/../raw", "/bugs%0d%0aLocation:", "/bugs/BUG-1#fragment"]:
         _, headers, _ = board("/bugs/login?" + urlencode({"next":value}), cookie=cookie)
@@ -92,6 +93,9 @@ def test_private_index_filters_and_output_encoding(board, monkeypatch):
     assert status == 200 and hostile not in body and "&lt;script&gt;" in body
     listing.assert_called_once_with(db, latest=False, player="p", q=hostile)
     assert headers["Cache-Control"] == "no-store" and "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+    assert f"script-src 'sha256-{bug_views.INDEX_SCRIPT_HASH}'" in headers["Content-Security-Policy"]
+    assert "connect-src 'self'" in headers["Content-Security-Policy"]
+    assert "每 60 秒自动刷新" in body
 
 
 def test_workflow_writes_visible_in_detail_and_list(board, tmp_path, monkeypatch):
@@ -101,7 +105,8 @@ def test_workflow_writes_visible_in_detail_and_list(board, tmp_path, monkeypatch
     with closing(connect()) as db, db:
         add_sample(db, dict(key="r1", fingerprint="s1", title="缺少配置", module="测试", priority="P2",
                             classification_reason="可定位", source="diagnostic", player="test-player",
-                            session="x", channel="taptap", version="unity-test", occurred="", received="2026-01-01",
+                            session="x", channel="taptap", version="unity-test",
+                            occurred="2026-01-01T23:54:01.123456+00:00", received="2026-01-02T00:01:00+00:00",
                             message="<缺少配置>", stack="Acme.Example()", context={"scene":"World"}))
     cookie, csrf = login(board)
     entry = "/bugs/BUG-000001"
@@ -113,11 +118,15 @@ def test_workflow_writes_visible_in_detail_and_list(board, tmp_path, monkeypatch
         status, headers, _ = board(entry, {"action":"transition", "status":target,"csrf":csrf,
                                            "revision":row["revision"], **fields},cookie)
         assert (status, headers.get("Location")) == (303, entry)
-    status, _, body = board(entry, cookie=cookie)
+    status, headers, body = board(entry, cookie=cookie)
     assert status == 200 and "已修复" in body and "正式入口回测通过" in body
+    assert "<script>" not in body and "script-src" not in headers["Content-Security-Policy"]
+    assert body.count("2026-01-02 07:54:01") == 2
     assert "&lt;缺少配置&gt;" in body and "test-player" in body
     stale = {"action":"edit", "priority":"P1", "csrf":csrf, "revision":row["revision"]}
     status, _, body = board(entry, stale,cookie)
     assert status == 400 and "记录已更新" in body
     status, _, body = board("/bugs?" + urlencode({"scope":"all", "status":"已修复"}),cookie=cookie)
     assert status == 200 and "BUG-000001" in body
+    assert body.count("2026-01-02 07:54:01") == 4
+    assert "首次发生（北京时间）" in body and "最近发生（北京时间）" in body
