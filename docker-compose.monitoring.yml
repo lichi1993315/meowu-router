@@ -125,11 +125,43 @@ services:
     volumes:
       - ./data:/app/data
       - ./output:/app/output:ro
+      - ./.secrets/bug_admin.json:/run/secrets/bug_admin.json:ro
     environment:
+      - BUG_FEISHU_URL=https://meowjito.feishu.cn/base/FgW7bNZdOai6JrsSY2acJuFpnwh?table=tblqz7ZPb4oWHLKK
       - ADMIN_PORT=9095
       - DB_PATH=/app/data/conversations.db
       - OUTPUT_DIR=/app/output
     command: [ "python", "-u", "developer_admin.py" ]
+    logging: *default-logging
+    restart: unless-stopped
+
+  bug-sync:
+    build:
+      context: .
+      dockerfile: Dockerfile.metrics
+    volumes:
+      - ./data:/app/data
+    environment:
+      BUG_FEISHU_BASE_TOKEN: FgW7bNZdOai6JrsSY2acJuFpnwh
+      BUG_FEISHU_TABLE_ID: tblqz7ZPb4oWHLKK
+      BUG_BOARD_URL: https://api.meowuisland.com/bugs
+      FEISHU_BOT_API_KEY: ${FEISHU_BOT_API_KEY}
+      FEISHU_BOT_API_SECRET: ${FEISHU_BOT_API_SECRET}
+    command: ["python", "-u", "bug_feishu.py", "--watch"]
+    logging: *default-logging
+    restart: unless-stopped
+
+  bug-ingest:
+    build:
+      context: .
+      dockerfile: Dockerfile.metrics
+    volumes:
+      - ./data:/app/data
+      - ./output:/app/output:ro
+    environment:
+      BUG_RELEASES_PATH: /app/data/bug_public_versions.json
+      BUG_RECOVERY_DIR: /app/data/bug_recovery
+    command: ["sh", "-c", "while true; do python -u bug_ingest.py; sleep 900; done"]
     logging: *default-logging
     restart: unless-stopped
 

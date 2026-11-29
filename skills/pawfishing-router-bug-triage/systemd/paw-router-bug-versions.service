@@ -1,0 +1,6 @@
+[Unit]
+Description=Verify PawFishing public platforms and publish bug board package manifest
+[Service]
+Type=oneshot
+ExecStart=%h/.codex/skills/pawfishing-router-bug-triage/scripts/router-bugs versions
+TimeoutStartSec=180

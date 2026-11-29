@@ -1,5 +1,11 @@
 api.meowuisland.com {
-	reverse_proxy router-api:8000
+	@bug_board path /bugs /bugs/*
+	handle @bug_board {
+		reverse_proxy host.docker.internal:9095
+	}
+	handle {
+		reverse_proxy router-api:8000
+	}
 
 	encode gzip
 

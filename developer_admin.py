@@ -19,6 +19,8 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import jieba
 
+import bug_views
+
 PORT = int(os.getenv("ADMIN_PORT", "9095"))
 DB_PATH = os.getenv("DB_PATH", "/app/data/conversations.db")
 OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "/app/output")).resolve()
@@ -1009,6 +1011,7 @@ def render_main_page(message, page=1, sort=DEFAULT_USER_SORT, search=""):
     <h1>用户管理后台</h1>
     {message}
     <div style="display:flex; justify-content:flex-end; margin-bottom:14px;">
+        <a class="btn btn-view" href="{escape(os.getenv('BUG_BOARD_URL', 'https://api.meowuisland.com/bugs'))}">Router Bug 看板</a>
         <a class="btn btn-black" href="/logout">退出登录</a>
     </div>
     <div class="stats">
@@ -1301,6 +1304,8 @@ class Handler(BaseHTTPRequestHandler):
         return is_authenticated(self.headers.get("Cookie", ""))
 
     def do_GET(self):
+        if bug_views.serve(self):
+            return
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         message = ""
@@ -1385,6 +1390,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_html(html_page('<div class="error">页面不存在</div><a class="btn btn-player" href="/">返回列表</a>'), 404)
 
     def do_POST(self):
+        if bug_views.serve(self):
+            return
         parsed = urlparse(self.path)
 
         if parsed.path != "/login":

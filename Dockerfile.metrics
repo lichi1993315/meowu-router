@@ -45,3 +45,5 @@ COPY module_analytics.py /app/
 # Explicit telemetry migration and shared bounded transaction policy.
 COPY sqlite_runtime.py /app/
 COPY tools/telemetry_database.py /app/tools/telemetry_database.py
+
+COPY bug_store.py bug_ingest.py bug_views.py bug_feishu.py bug_tasks.py /app/
