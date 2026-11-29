@@ -78,6 +78,34 @@ def apply_releases(db, entries):
                    (channel, old.get('version',''),int(ok),checked or (prev['checked_at'] if prev else ''),evidence))
 
 
+def best_http_diagnostic(message):
+    """Decode only diagnostic fields. Old BestHTTP previews may end inside a wire/header dump."""
+    if not message.startswith('{"tid":'):
+        return None
+    match = re.search(r'"div"\s*:\s*"([\w.]+)"',message)
+    if not match:
+        return None
+    division = match[1]
+    decoder = json.JSONDecoder()
+    exceptions = re.search(r'"ex"\s*:\s*(?=\[)',message)
+    errors = []
+    if exceptions:
+        try:
+            errors, _ = decoder.raw_decode(message, exceptions.end())
+        except ValueError:
+            pass
+    if isinstance(errors,list) and errors and isinstance(errors[0],dict):
+        first = errors[0]
+        cause = clean(first.get('msg') or first.get('type'),600)
+        trace = clean(first.get('stack'),8000)
+        if cause:
+            # ex is independent of the logger's thread ID, wire dumps and request context.
+            return f'{division}: {cause}',trace,division
+    if division == 'HTTP2Stream' and re.search(r'"msg"\s*:\s*"\[\d+\] ProcessIncomingFrames - Header Frames:',message):
+        # A clipped frame dump proves the operation, but may have hidden the actual exception.
+        return 'HTTP2Stream.ProcessIncomingFrames 处理 Header Frames 时报错（异常详情缺失）','',division
+    return f'{division} 报错（缺少可解析的异常详情）','',division
+
 def prepare(record, source, key, versions):
     p = record.get('payload',record.get('body'))
     h = {str(k).lower():v for k,v in (record.get('headers') or {}).items()}
@@ -106,6 +134,9 @@ def prepare(record, source, key, versions):
     classification = clean(p.get('classification') or p.get('reason') or p.get('error_reason'),200)
     message = message or classification or '未知错误'
     stack = clean(p.get('stack_trace') or p.get('stack') or p.get('stacktrace')) or '\n'.join(preview_lines[frame_at:])
+    vendor = best_http_diagnostic(message)
+    if vendor:
+        message, stack, vendor_module = vendor
     frames = [LOCATION.sub('',line).strip() for line in stack.splitlines() if FRAME.match(line)]
     business = [line for line in frames if not re.match(r'^(at\s+)?(?:System|UnityEngine|Unity\.Collections)\.',line)]
     sig_frames = (business or frames)[:3]
@@ -128,11 +159,15 @@ def prepare(record, source, key, versions):
     signature = [classification,normal,sig_frames]
     if not sig_frames and resource:
         signature = [classification,exception.group(1) if exception else normal,resource]
-    elif not sig_frames:
+    elif not sig_frames and not (
+            vendor and ('Header Frames' in message or "Ping ACK isn't received" in message)
+            or re.fullmatch(r"Skin can't found: [\w.-]{1,120}",message)):
         signature.append(source_key)
     fingerprint = digest(*signature)
     frame_method = re.search(r'(?:at\s+)?([\w.]+)[.:][\w<>]+\s*\(',sig_frames[0]) if sig_frames else None
     module = frame_method.group(1).split('.')[-1] if frame_method else classification or '待定位'
+    if vendor:
+        module = vendor_module
     fatal = classification in ('native_crash','managed_fatal')
     ctx = {k:clean(p[k],400) for k in ('scene','scene_name','phase','current_task_title','classification') if p.get(k)}
     for key_env in ('runtime_environment','client_environment','server_environment'):
@@ -148,7 +183,7 @@ def prepare(record, source, key, versions):
         ctx.setdefault('phase',header.group(1)[:250])
     if resource:
         ctx['资源键'] = resource
-    if not sig_frames and not resource:
+    if not sig_frames and source_key in signature:
         ctx['归类'] = '缺少可识别栈帧，保留为独立样本，待人工核对相似报告'
     # Match a recovered notification only with the exact source report that generated it.
     # Use the Router receipt timestamp (including microseconds) and original preview, never player identity alone.

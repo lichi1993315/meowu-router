@@ -176,3 +176,23 @@ def test_addressable_key_without_stack_and_lock(tmp_path):
         assert not store.list_bugs(db)
     assert ingest.run(db,logs,rel)['status']=='ok'
     assert sorted(b['reports'] for b in store.list_bugs(db))==[1,2]
+
+
+def test_clipped_vendor_diagnostics_remove_wire_payload_and_keep_operation(tmp_path):
+    db,logs,rel=setup(tmp_path)
+    rows=[record(str(i),received=i) for i in range(1,5)]
+    for i,r in enumerate(rows):
+        p=r['payload']
+        del p['stack_trace'],p['error_message']
+        if i%2:
+            m=json.dumps({'tid':i,'div':'HTTP2ContentConsumer','ex':[{'msg':"Ping ACK isn't received in time!",
+               'stack':'  at Best.HTTP.Consumer.Run () [0x0072e] in /Packages/HTTP2.cs:381'}]},separators=(',',':'))
+            p['message']=m[:-1]+',"more":"clipped'
+        else:
+            p['message']='{"tid":'+str(i)+',"div":"HTTP2Stream","msg":"['+str(i)+'] ProcessIncomingFrames - Header Frames: [payload=PRIVATE_BYTES'
+    diagnostic(logs,rows)
+    ingest.run(db,logs,rel)
+    groups=store.list_bugs(db)
+    assert sorted(g['reports'] for g in groups)==[2,2]
+    for group in groups:
+        assert 'PRIVATE_BYTES' not in json.dumps(store.get_bug(db,group['id']))
