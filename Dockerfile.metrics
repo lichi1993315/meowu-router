@@ -17,7 +17,7 @@ COPY version_utils.py .
 COPY playtime_store.py .
 COPY developer_admin.py .
 COPY import_gameplay_telemetry.py .
-COPY cleanup_output_retention.py .
+COPY cleanup_output_retention.py output_backup.py ./
 
 # 创建数据目录
 RUN mkdir -p /app/data /app/output

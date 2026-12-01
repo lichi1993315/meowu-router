@@ -200,7 +200,7 @@ services:
     logging: *default-logging
     restart: unless-stopped
 
-  # Output Retention - 归档并清理 30 天前的原始 router 输出
+  # Output Retention - 归档并清理原始 router 输出；只删工作机已备份的（docs/output-backup.md）
   output-retention:
     build:
       context: .

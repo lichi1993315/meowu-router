@@ -3,6 +3,11 @@ Archive and remove old router output files.
 
 Files older than OUTPUT_RETENTION_DAYS are written into timestamped tar.gz
 archives under OUTPUT_ARCHIVE_DIR, then deleted from OUTPUT_DIR.
+
+Only logs the work machine has backed up (output_backup.py receipts, same size
+and mtime) are ever deleted, by age, by the size cap or by the free-space
+guard; the rest stay until they are copied. Databases kept under output/ are
+never touched.
 """
 
 import argparse
@@ -14,6 +19,8 @@ import tarfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+import output_backup
 
 
 OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "/app/output"))
@@ -55,6 +62,24 @@ logging.basicConfig(
 )
 logger = logging.getLogger("output_retention")
 
+# receipts of this round (output_backup.receipts): which logs may be deleted
+_known: dict = {}
+_held: dict[Path, int] = {}
+
+
+def deletable(paths: list[Path]) -> list[Path]:
+    """The backed-up logs among `paths`; the others are counted as held back."""
+    out = []
+    for path in paths:
+        if output_backup.backed_up(path, _known, OUTPUT_DIR):
+            out.append(path)
+        elif output_backup.is_log(path):
+            try:
+                _held[path] = path.stat().st_size
+            except FileNotFoundError:
+                pass
+    return out
+
 
 def disk_usage_path(path: Path) -> Path:
     current = path
@@ -90,7 +115,7 @@ def iter_expired_files(cutoff_ts: float) -> list[Path]:
                 expired.append(path)
         except FileNotFoundError:
             continue
-    return sorted(expired)
+    return sorted(deletable(expired))
 
 
 def total_size(paths: list[Path]) -> int:
@@ -203,7 +228,7 @@ def prune_output_size() -> tuple[int, int]:
     files = sorted(iter_files(OUTPUT_DIR), key=lambda path: path.stat().st_mtime)
     output_bytes = total_size(files)
     to_delete = []
-    for path in files:
+    for path in deletable(files):
         if output_bytes <= OUTPUT_MAX_BYTES:
             break
         try:
@@ -247,7 +272,7 @@ def protect_min_free_space() -> tuple[int, int, int, int]:
         free_bytes += size
     archive_deleted, archive_deleted_bytes = delete_files(to_delete)
 
-    output_files = sorted(iter_files(OUTPUT_DIR), key=lambda path: path.stat().st_mtime)
+    output_files = sorted(deletable(iter_files(OUTPUT_DIR)), key=lambda path: path.stat().st_mtime)
     to_delete = []
     free_bytes = free_bytes_for(OUTPUT_DIR)
     for path in output_files:
@@ -292,6 +317,23 @@ def prune_empty_dirs() -> int:
 
 
 def run_once() -> int:
+    global _known
+    db = output_backup.connect()
+    try:
+        output_backup.forget_missing(db, OUTPUT_DIR)
+        _known = output_backup.receipts(db)
+    finally:
+        db.close()
+    _held.clear()
+    try:
+        return _run_once()
+    finally:
+        if _held:
+            logger.warning("Kept %s log(s) (%s bytes) that are not backed up to the work machine yet; "
+                           "see python3 output_backup.py status", len(_held), sum(_held.values()))
+
+
+def _run_once() -> int:
     cutoff_ts = time.time() - (RETENTION_DAYS * 86400)
     expired_files = iter_expired_files(cutoff_ts)
     archive_pruned, archive_pruned_bytes = prune_archive_files()
