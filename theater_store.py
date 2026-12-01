@@ -1,8 +1,11 @@
-"""Little-theater LLM calls kept for review: which calls are theater, what they cost, how they were labelled.
+"""LLM calls kept for review: the little theater, players chatting with cats and residents, background writing.
 
 The router writes every /chat/completions call to OUTPUT_DIR/<user>/<time>-<id>.jsonl (a request line, then a response
-line) and the retention job archives those after 30 days. `ingest` copies the theater calls into their own SQLite file so
-the review board and its labels outlive that window. Labels live in their own tables: re-ingesting never touches them.
+line) and the retention job archives those after 30 days. `ingest` copies the calls this board reviews into their own
+SQLite file so the board and its labels outlive that window: theater and player chats in full, background writing
+(diaries, memories, reflection, cats acting alone) as a sample (`ai_kinds.BACKGROUND_PERCENT`). Each call has an area
+(`theater` / `chat` / `background`); `ai_kinds` reads the non-theater ones. Labels live in their own tables:
+re-ingesting never touches them.
 """
 import hashlib
 import json
@@ -11,8 +14,11 @@ import os
 import re
 import sqlite3
 import time
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import ai_kinds
 
 UTC = timezone.utc
 # Unity's LlmTokenPricing (USD per million tokens, checked 2026-09-15); models not listed have no cost.
@@ -24,13 +30,21 @@ USD_TO_CNY = float(os.getenv("THEATER_USD_TO_CNY", "7.25"))
 # A request with no response after this long is kept as an unanswered call.
 PENDING_SECONDS = 600
 # Raise when `classify` / `build_call` change: the next ingest re-reads every log once.
-CLASSIFIER = 2
+CLASSIFIER = 3
 
-KINDS = {
+THEATER_KINDS = {
     "live": "双猫小剧场", "recap": "今日汇报", "guess": "猜猜是哪个词",
     "writer": "编剧", "polish": "台词润色", "director": "演出导演", "impression": "演后印象",
 }
+KINDS = {**THEATER_KINDS, **ai_kinds.KINDS}
+AREAS = {"theater": "小剧场", "chat": "玩家对话", "background": "后台生成"}
 TAGS = ("人设跑偏", "台词生硬", "逻辑不通", "重复", "与梗概不符", "导演用错动作", "格式错误", "不当内容")
+TAGS_BY_AREA = {"theater": TAGS, "chat": ai_kinds.CHAT_TAGS, "background": ai_kinds.BACKGROUND_TAGS}
+# Added after the first release; `connect` adds them to an older database.
+NEW_COLUMNS = {"area": "TEXT NOT NULL DEFAULT 'theater'", "speaker": "TEXT NOT NULL DEFAULT ''",
+               "player_name": "TEXT NOT NULL DEFAULT ''", "player_text": "TEXT NOT NULL DEFAULT ''",
+               "reply_text": "TEXT NOT NULL DEFAULT ''", "keyword": "TEXT NOT NULL DEFAULT ''",
+               "words": "TEXT NOT NULL DEFAULT '[]'", "flags": "TEXT NOT NULL DEFAULT '[]'"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -62,7 +76,38 @@ def connect(path=None):
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
+    have = {r[1] for r in db.execute("PRAGMA table_info(calls)")}
+    for name, decl in NEW_COLUMNS.items():
+        if name not in have:
+            db.execute(f"ALTER TABLE calls ADD COLUMN {name} {decl}")
+    db.execute("CREATE INDEX IF NOT EXISTS calls_area ON calls(area, at)")
+    db.commit()
     return db
+
+
+def _pack(value):
+    """A stored JSON document, compressed: prompts run to tens of kilobytes."""
+    return zlib.compress(json.dumps(value, ensure_ascii=False).encode(), 6)
+
+
+def _unpack(stored):
+    if not stored:
+        return None
+    if isinstance(stored, bytes):
+        stored = zlib.decompress(stored).decode()
+    return json.loads(stored)
+
+
+def _strip_signatures(value):
+    """Drop Gemini's opaque thought signatures and empty Vertex fields (often longer than the answer)."""
+    if isinstance(value, dict):
+        return {k: _strip_signatures(v) for k, v in value.items()
+                if k not in ("provider_specific_fields", "thinking_blocks") and not k.startswith("vertex_ai_")}
+    if isinstance(value, list):
+        return [_strip_signatures(v) for v in value]
+    if isinstance(value, str) and "__thought__" in value:
+        return value.split("__thought__", 1)[0]
+    return value
 
 
 # ---------- what a call is ----------
@@ -106,6 +151,14 @@ def classify(body):
         if word in head:
             return kind, ""
     return "writer", ""
+
+
+def classify_call(body, path=""):
+    """(area, kind, version) of a call this board keeps, or None."""
+    theater = classify(body)
+    if theater:
+        return ("theater", *theater)
+    return ai_kinds.classify(body, path)
 
 
 def roles_of(prompt):
@@ -191,7 +244,7 @@ def call_id(path):
 def build_call(path, request, response):
     """The row for one logged call (response may be None: unanswered)."""
     body = request.get("body") if isinstance(request.get("body"), dict) else {}
-    kind, version = classify(body)
+    area, kind, version = classify_call(body, path)
     headers = {str(k).lower(): str(v) for k, v in (request.get("headers") or {}).items()}
     prompt = prompt_text(body)
     resp_body = (response or {}).get("body")
@@ -207,8 +260,10 @@ def build_call(path, request, response):
         error = f"HTTP {status}：{json.dumps(detail, ensure_ascii=False)[:300] if detail else ''}"
     elif finish == "length":
         error = "输出被截断（max_tokens）"
-    else:
+    elif area == "theater":
         error = parse_error
+    else:  # chats answer in plain text or tool calls, not one JSON document
+        error = "" if raw.strip() or ai_kinds.tool_calls(resp_body if isinstance(resp_body, dict) else None) else "没有输出"
     user = str(request.get("user_id") or "anonymous_user")
     agent = headers.get("user-agent", "")
     client = headers.get("x-client-version") or ("node" if agent.startswith("node") else agent[:40])
@@ -219,17 +274,34 @@ def build_call(path, request, response):
     snippet = snippet or (lines[0]["text"] if lines else "") or (first_segment or {}).get("staging") or ""
     snippet = str(snippet or (raw[:80] if not output else ""))[:120]
     request_keep = {k: v for k, v in body.items() if k not in ("api_key",)}
+    extra = {"speaker": "", "player_name": "", "player_text": "", "reply_text": "", "keyword": "", "words": [], "flags": []}
+    if area == "theater":
+        extra["keyword"], extra["words"] = ai_kinds.theater_words(prompt)
+        title = title_of(kind, prompt)
+    else:
+        pieces, _ = ai_kinds.reply_of(kind, resp_body if isinstance(resp_body, dict) else None, body)
+        extra["speaker"] = ai_kinds.speaker_of(kind, body)
+        extra["player_name"], extra["player_text"] = ai_kinds.player_said(kind, body)
+        extra["reply_text"] = "\n".join((f"{p['who']}：" if p["who"] else "") + p["text"] for p in pieces)[:2000]
+        if response is not None and status in (None, 200):
+            extra["flags"] = ai_kinds.flags_of(kind, pieces)
+        title = extra["speaker"] or KINDS.get(kind, kind)
+        if area == "background":
+            pieces = [{"text": ai_kinds.readable_snippet(resp_body if isinstance(resp_body, dict) else None) or raw[:80]}]
+        snippet = (pieces[0]["text"] if pieces else raw[:80])[:120]
+    extra["words"] = json.dumps(extra["words"], ensure_ascii=False)
+    extra["flags"] = json.dumps(extra["flags"], ensure_ascii=False)
     return {
         "id": call_id(path), "path": path, "at": _utc_iso(request.get("timestamp")), "user_id": user,
         "kind": kind, "version": version, "prompt_key": str(body.get("prompt_cache_key") or ""), "model": model,
         "client": client, "platform": headers.get("x-client-platform", ""), "dev": int(dev),
         "session_id": headers.get("x-session-id", ""), "request_id": headers.get("x-llm-request-id", ""),
-        "title": title_of(kind, prompt), "snippet": snippet,
+        "area": area, "title": title, "snippet": snippet, **extra,
         "status": status, "duration_ms": (response or {}).get("duration_ms"), "finish": finish, "error": error,
         "input_tokens": input_tokens, "cached_tokens": cached, "output_tokens": output_tokens,
         "cost_cny": cost_cny(model, input_tokens, cached, output_tokens),
-        "request": json.dumps(request_keep, ensure_ascii=False),
-        "response": json.dumps(resp_body, ensure_ascii=False) if resp_body is not None else "",
+        "request": _pack(request_keep),
+        "response": _pack(_strip_signatures(resp_body)) if resp_body is not None else "",
         "output": json.dumps(output, ensure_ascii=False) if output is not None else raw,
     }
 
@@ -275,7 +347,7 @@ def ingest(db, output_dir=None, now=None):
                 continue
             request = records.get("request")
             body = (request or {}).get("body")
-            theater = request is not None and classify(body) is not None
+            theater = request is not None and classify_call(body, rel) is not None
             response = records.get("response")
             if theater and response is None and now - st.st_mtime < PENDING_SECONDS:
                 continue  # still waiting for the answer: look again next round
@@ -294,8 +366,9 @@ def ingest(db, output_dir=None, now=None):
 
 # ---------- reading ----------
 
-LIST_COLUMNS = ("id, at, user_id, kind, version, model, client, platform, dev, title, snippet, status, duration_ms,"
-                " error, input_tokens, cached_tokens, output_tokens, cost_cny")
+LIST_COLUMNS = ("id, at, user_id, area, kind, version, model, client, platform, dev, title, snippet, status, duration_ms,"
+                " error, input_tokens, cached_tokens, output_tokens, cost_cny, speaker, player_name, player_text,"
+                " reply_text, keyword, words, flags")
 
 
 def _filters(q):
@@ -305,7 +378,7 @@ def _filters(q):
         where.append("c.at >= ? AND c.at < ?")
         args += [start.astimezone(UTC).isoformat(timespec="seconds"),
                  (start + timedelta(days=1)).astimezone(UTC).isoformat(timespec="seconds")]
-    for key in ("kind", "version", "client", "user_id"):
+    for key in ("area", "kind", "version", "client", "user_id", "keyword"):
         if q.get(key):
             where.append(f"c.{key} = ?")
             args.append(q[key])
@@ -314,6 +387,12 @@ def _filters(q):
         args.append(int(q["dev"]))
     if q.get("error") == "1":
         where.append("c.error != ''")
+    flag = q.get("flag")
+    if flag == "any":
+        where.append("c.flags != '[]'")
+    elif flag in ai_kinds.FLAG_NAMES:
+        where.append("c.flags LIKE ?")
+        args.append(f'%"{flag}"%')
     verdict = q.get("verdict")
     if verdict == "todo":
         where.append("COALESCE(l.verdict, '') = ''")
@@ -322,9 +401,18 @@ def _filters(q):
         args.append(verdict)
     if q.get("q"):
         like = "%" + q["q"].replace("%", "") + "%"
-        where.append("(c.user_id LIKE ? OR c.title LIKE ? OR c.client LIKE ? OR c.snippet LIKE ?)")
-        args += [like] * 4
+        cols = ("user_id", "title", "client", "snippet", "player_name", "player_text", "reply_text", "keyword", "words")
+        where.append("(" + " OR ".join(f"c.{c} LIKE ?" for c in cols) + ")")
+        args += [like] * len(cols)
     return (" WHERE " + " AND ".join(where)) if where else "", args
+
+
+def _row(r):
+    out = dict(r)
+    for key in ("words", "flags"):
+        if key in out:
+            out[key] = json.loads(out[key] or "[]")
+    return out
 
 
 def list_calls(db, q, limit=200):
@@ -334,38 +422,63 @@ def list_calls(db, q, limit=200):
                       f"{where} ORDER BY c.at DESC LIMIT ?", args + [limit]).fetchall()
     total = db.execute(f"SELECT COUNT(*), COALESCE(SUM(c.cost_cny),0) FROM calls c LEFT JOIN labels l ON l.call_id = c.id{where}",
                        args).fetchone()
-    return {"items": [dict(r) for r in rows], "total": total[0], "cost_cny": total[1]}
+    return {"items": [_row(r) for r in rows], "total": total[0], "cost_cny": total[1]}
 
 
-def facets(db):
-    pick = lambda col: [r[0] for r in db.execute(f"SELECT {col} FROM calls GROUP BY {col} ORDER BY MAX(at) DESC LIMIT 50")]
-    return {"kinds": [{"id": k, "name": KINDS.get(k, k)} for k in pick("kind")], "versions": pick("version"),
-            "clients": pick("client"), "tags": list(TAGS)}
+def facets(db, area=None):
+    cond, args = ("WHERE area = ?", [area]) if area else ("", [])
+    pick = lambda col: [r[0] for r in db.execute(
+        f"SELECT {col} FROM calls {cond} GROUP BY {col} ORDER BY MAX(at) DESC LIMIT 50", args)]
+    counts = dict(db.execute("SELECT area, COUNT(*) FROM calls GROUP BY area").fetchall())
+    return {"areas": [{"id": a, "name": n, "count": counts.get(a, 0)} for a, n in AREAS.items()],
+            "kinds": [{"id": k, "name": KINDS.get(k, k)} for k in pick("kind")], "versions": pick("version"),
+            "clients": pick("client"), "tags": list(TAGS_BY_AREA.get(area or "theater", TAGS)),
+            "tags_by_area": {a: list(t) for a, t in TAGS_BY_AREA.items()},
+            "flags": [{"id": f, "name": n} for f, n in ai_kinds.FLAG_NAMES.items()],
+            "background_percent": ai_kinds.BACKGROUND_PERCENT}
 
 
 def get_call(db, ident):
     row = db.execute("SELECT * FROM calls WHERE id = ?", (ident,)).fetchone()
     if row is None:
         return None
-    call = dict(row)
-    for key in ("request", "response"):
-        call[key] = json.loads(call[key]) if call[key] else None
+    call = _row(row)
+    call["request"], call["response"] = _unpack(call["request"]), _unpack(call["response"])
     try:
         call["output"] = json.loads(call["output"]) if call["output"] else None
         call["output_raw"] = None
     except ValueError:
         call["output_raw"], call["output"] = call["output"], None
     call["kind_name"] = KINDS.get(call["kind"], call["kind"])
-    call["lines"] = spoken_lines(call["output"])
-    call["roles"] = roles_of(prompt_text(call["request"] or {}))
+    call["area_name"] = AREAS.get(call["area"], call["area"])
+    call["flag_names"] = [ai_kinds.FLAG_NAMES.get(f, f) for f in call["flags"]]
     label = db.execute("SELECT verdict, tags, note, by, at FROM labels WHERE call_id = ?", (ident,)).fetchone()
     call["label"] = {**dict(label), "tags": json.loads(label["tags"])} if label else None
     call["line_labels"] = [{**dict(r), "tags": json.loads(r["tags"])} for r in db.execute(
         "SELECT line, tags, note, by, at FROM line_labels WHERE call_id = ? ORDER BY line", (ident,))]
-    # the other calls of the same play: Unity retries a recap, other callers chain writer → polish → director
+    if call["area"] == "theater":
+        call["lines"] = spoken_lines(call["output"])
+        call["roles"] = roles_of(prompt_text(call["request"] or {}))
+        # the other calls of the same play: Unity retries a recap, other callers chain writer → polish → director
+        call["siblings"] = [dict(r) for r in db.execute(
+            "SELECT id, at, kind, version, error FROM calls WHERE user_id = ? AND id != ? AND title = ?"
+            " AND ABS(julianday(at) - julianday(?)) < 2.0/1440 ORDER BY at", (call["user_id"], ident, call["title"], call["at"]))]
+        return call
+    pieces, extra = ai_kinds.reply_of(call["kind"], call["response"], call["request"])
+    call["pieces"], call["reply_extra"] = pieces, extra
+    call["lines"] = [{"who": p["who"], "text": p["text"], "part": p["part"]} for p in pieces]
+    call["roles"] = {}
+    # one player message makes a fast reply and a follow-up: the same words within two minutes
     call["siblings"] = [dict(r) for r in db.execute(
-        "SELECT id, at, kind, version, error FROM calls WHERE user_id = ? AND id != ? AND title = ?"
-        " AND ABS(julianday(at) - julianday(?)) < 2.0/1440 ORDER BY at", (call["user_id"], ident, call["title"], call["at"]))]
+        "SELECT id, at, kind, version, error FROM calls WHERE user_id = ? AND id != ? AND area = 'chat'"
+        " AND player_text != '' AND player_text = ? AND ABS(julianday(at) - julianday(?)) < 2.0/1440 ORDER BY at",
+        (call["user_id"], ident, call["player_text"], call["at"]))] if call["player_text"] else []
+    # the conversation around it: this player's chats with the same speaker within half an hour either side
+    call["thread"] = [_row(r) for r in db.execute(
+        "SELECT c.id, c.at, c.kind, c.player_name, c.player_text, c.reply_text, c.flags, c.error,"
+        " COALESCE(l.verdict, '') verdict FROM calls c LEFT JOIN labels l ON l.call_id = c.id WHERE c.user_id = ?"
+        " AND c.area = 'chat' AND c.speaker = ? AND ABS(julianday(c.at) - julianday(?)) < 30.0/1440 ORDER BY c.at LIMIT 60",
+        (call["user_id"], call["speaker"], call["at"]))] if call["area"] == "chat" else []
     return call
 
 
@@ -400,36 +513,58 @@ def save_label(db, ident, by, verdict=None, tags=None, note=None, line=None):
     return get_call(db, ident)
 
 
-def stats(db, days=7):
+def stats(db, days=7, area=None):
     since = (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
+    scope, scope_args = ("c.at >= ?" + (" AND c.area = ?" if area else "")), [since] + ([area] if area else [])
+    plain = scope.replace("c.", "")
     rows = db.execute(
-        "SELECT c.kind, c.version, c.model, MIN(c.at) first, MAX(c.at) last, COUNT(*) n, SUM(l.verdict IN ('good','bad')) labeled,"
-        " SUM(l.verdict = 'good') good, SUM(l.verdict = 'bad') bad, SUM(c.error != '') failed,"
-        " AVG(c.cost_cny) cost, AVG(c.duration_ms) ms FROM calls c LEFT JOIN labels l ON l.call_id = c.id"
-        " WHERE c.at >= ? GROUP BY c.kind, c.version, c.model ORDER BY c.kind, last DESC", (since,)).fetchall()
+        "SELECT c.area, c.kind, c.version, c.model, MIN(c.at) first, MAX(c.at) last, COUNT(*) n,"
+        " SUM(l.verdict IN ('good','bad')) labeled, SUM(l.verdict = 'good') good, SUM(l.verdict = 'bad') bad,"
+        " SUM(c.error != '') failed, SUM(c.flags != '[]') flagged, AVG(c.cost_cny) cost, AVG(c.duration_ms) ms"
+        f" FROM calls c LEFT JOIN labels l ON l.call_id = c.id WHERE {scope}"
+        " GROUP BY c.area, c.kind, c.version, c.model ORDER BY c.area, c.kind, last DESC", scope_args).fetchall()
     out = []
     for r in rows:
+        group = (since, r["kind"], r["version"], r["model"])
         durations = [x[0] for x in db.execute(
             "SELECT duration_ms FROM calls WHERE at >= ? AND kind = ? AND version = ? AND model = ? AND duration_ms IS NOT NULL"
-            " ORDER BY duration_ms", (since, r["kind"], r["version"], r["model"]))]
-        tags = {}
+            " ORDER BY duration_ms", group)]
+        tags, flags = {}, {}
         for (raw,) in db.execute("SELECT l.tags FROM labels l JOIN calls c ON c.id = l.call_id WHERE c.at >= ? AND c.kind = ?"
-                                 " AND c.version = ? AND c.model = ?", (since, r["kind"], r["version"], r["model"])):
+                                 " AND c.version = ? AND c.model = ?", group):
             for t in json.loads(raw):
                 tags[t] = tags.get(t, 0) + 1
+        for (raw,) in db.execute("SELECT flags FROM calls WHERE at >= ? AND kind = ? AND version = ? AND model = ?"
+                                 " AND flags != '[]'", group):
+            for f in json.loads(raw):
+                flags[f] = flags.get(f, 0) + 1
         out.append({**dict(r), "kind_name": KINDS.get(r["kind"], r["kind"]),
                     "p95_ms": durations[max(0, math.ceil(len(durations) * 0.95) - 1)] if durations else None,
-                    "tags": sorted(tags.items(), key=lambda x: -x[1])[:4]})
-    totals = db.execute("SELECT COUNT(*) n, COALESCE(SUM(cost_cny),0) cost, SUM(error != '') failed, AVG(duration_ms) ms"
-                        " FROM calls WHERE at >= ?", (since,)).fetchone()
+                    "tags": sorted(tags.items(), key=lambda x: -x[1])[:4],
+                    "flags": [[ai_kinds.FLAG_NAMES.get(f, f), n] for f, n in sorted(flags.items(), key=lambda x: -x[1])]})
+    totals = db.execute("SELECT COUNT(*) n, COALESCE(SUM(cost_cny),0) cost, SUM(error != '') failed, AVG(duration_ms) ms,"
+                        f" SUM(flags != '[]') flagged FROM calls WHERE {plain}", scope_args).fetchone()
     labeled = db.execute("SELECT SUM(l.verdict='good') good, SUM(l.verdict='bad') bad FROM labels l JOIN calls c ON c.id = l.call_id"
-                         " WHERE c.at >= ?", (since,)).fetchone()
-    tag_counts, reasons = {}, {}
-    for (raw,) in db.execute("SELECT l.tags FROM labels l JOIN calls c ON c.id = l.call_id WHERE c.at >= ?", (since,)):
+                         f" WHERE {scope}", scope_args).fetchone()
+    tag_counts, reasons, flag_counts = {}, {}, {}
+    for (raw,) in db.execute(f"SELECT l.tags FROM labels l JOIN calls c ON c.id = l.call_id WHERE {scope}", scope_args):
         for t in json.loads(raw):
             tag_counts[t] = tag_counts.get(t, 0) + 1
-    for reason, n in db.execute("SELECT error, COUNT(*) FROM calls WHERE at >= ? AND error != '' GROUP BY error ORDER BY 2 DESC LIMIT 8",
-                                (since,)):
+    for (raw,) in db.execute(f"SELECT flags FROM calls WHERE {plain} AND flags != '[]'", scope_args):
+        for f in json.loads(raw):
+            flag_counts[ai_kinds.FLAG_NAMES.get(f, f)] = flag_counts.get(ai_kinds.FLAG_NAMES.get(f, f), 0) + 1
+    for reason, n in db.execute(f"SELECT error, COUNT(*) FROM calls WHERE {plain} AND error != '' GROUP BY error"
+                                " ORDER BY 2 DESC LIMIT 8", scope_args):
         reasons[reason[:60]] = n
-    return {"days": days, "versions": out, "totals": {**dict(totals), **dict(labeled)},
-            "tags": sorted(tag_counts.items(), key=lambda x: -x[1]), "errors": sorted(reasons.items(), key=lambda x: -x[1])}
+    # the theater's topics: how often each came up and how its plays were judged
+    keywords = [dict(r) for r in db.execute(
+        "SELECT c.keyword, COUNT(*) n, SUM(l.verdict = 'good') good, SUM(l.verdict = 'bad') bad, SUM(c.error != '') failed"
+        f" FROM calls c LEFT JOIN labels l ON l.call_id = c.id WHERE {scope} AND c.area = 'theater' AND c.keyword != ''"
+        " GROUP BY c.keyword ORDER BY n DESC, MAX(c.at) DESC LIMIT 30", scope_args)]
+    players = [dict(r) for r in db.execute(
+        "SELECT player_text, COUNT(*) n FROM calls"
+        f" WHERE {plain} AND area = 'chat' AND kind != 'cat_act' AND player_text != ''"
+        " GROUP BY player_text ORDER BY n DESC LIMIT 20", scope_args)]
+    return {"days": days, "area": area or "", "versions": out, "totals": {**dict(totals), **dict(labeled)},
+            "tags": sorted(tag_counts.items(), key=lambda x: -x[1]), "errors": sorted(reasons.items(), key=lambda x: -x[1]),
+            "flags": sorted(flag_counts.items(), key=lambda x: -x[1]), "keywords": keywords, "player_texts": players}

@@ -166,7 +166,7 @@ services:
     logging: *default-logging
     restart: unless-stopped
 
-  # 小剧场 LLM 调用：每分钟把 output/ 里新的小剧场调用抄进 theater_monitor.sqlite3（不随 30 天归档删除）
+  # AI 调用监控台：每分钟把 output/ 里新的小剧场、玩家对话和抽样的后台调用抄进 theater_monitor.sqlite3（不随日志清理删除）
   theater-ingest:
     build:
       context: .

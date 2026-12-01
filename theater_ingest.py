@@ -1,4 +1,4 @@
-"""Copy new little-theater calls from the router logs into the review database (run in a loop by compose)."""
+"""Copy new reviewed LLM calls (theater, player chats, sampled background) from the router logs into the review database (run in a loop by compose)."""
 import argparse
 import time
 from contextlib import closing
@@ -14,7 +14,7 @@ def main():
         with closing(theater_store.connect()) as db:
             added = theater_store.ingest(db)
         if added:
-            print(f"theater ingest: {added} call(s)", flush=True)
+            print(f"ai-call ingest: {added} call(s)", flush=True)
         if not args.watch:
             return
         time.sleep(args.watch)

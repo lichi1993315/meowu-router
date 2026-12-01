@@ -1,4 +1,4 @@
-"""Authenticated review board for little-theater LLM calls (/theater): a static page and its JSON API.
+"""Authenticated review board for LLM calls (/theater): the little theater, player chats, background writing; a static page and its JSON API.
 
 Signs in with the bug board's credentials (BUG_ADMIN_CREDENTIALS) under its own cookie scoped to /theater.
 """
@@ -81,7 +81,7 @@ def _login_page(failed=False):
 
 def _app_page(user):
     return (f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>小剧场监控台</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>AI 调用监控台</title>
 <link rel="stylesheet" href="{ROOT}/static/app.css"></head>
 <body data-user="{escape(user, quote=True)}"><div id="app"></div>
 <script src="{ROOT}/static/app.js"></script></body></html>""")
@@ -125,9 +125,10 @@ def dispatch(handler, parsed, method):
         if path == ROOT + "/api/list":
             return _json(handler, 200, theater_store.list_calls(db, query, min(500, int(query.get("limit") or 200))))
         if path == ROOT + "/api/facets":
-            return _json(handler, 200, theater_store.facets(db))
+            return _json(handler, 200, theater_store.facets(db, query.get("area") or None))
         if path == ROOT + "/api/stats":
-            return _json(handler, 200, theater_store.stats(db, max(1, min(90, int(query.get("days") or 7)))))
+            return _json(handler, 200, theater_store.stats(db, max(1, min(90, int(query.get("days") or 7))),
+                                                                query.get("area") or None))
         m = re.fullmatch(ROOT + r"/api/call/([0-9a-f]{16})", path)
         if m and method == "GET":
             call = theater_store.get_call(db, m.group(1))
