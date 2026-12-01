@@ -1,0 +1,8 @@
+[Unit]
+Description=Send catgen per-order costs (player characters, cat skins) to the router cost ledger (llm_ledger.py)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/pc/hdd/develop/meowu-router-cost-board
+ExecStart=/usr/bin/python3 -u deploy/nas/catgen_cost_sync.py --push
+TimeoutStartSec=5min

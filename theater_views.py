@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import bug_views
+import llm_ledger
 import theater_store
 
 ROOT = "/theater"
@@ -121,6 +122,8 @@ def dispatch(handler, parsed, method):
     if path == ROOT:
         return _html(handler, 200, _app_page(user))
     query = {k: v[-1] for k, v in parse_qs(parsed.query, max_num_fields=20).items()}
+    if path.startswith(ROOT + "/api/cost/"):
+        return _cost_api(handler, path[len(ROOT) + 10:], query)
     with closing(theater_store.connect()) as db:
         if path == ROOT + "/api/list":
             return _json(handler, 200, theater_store.list_calls(db, query, min(500, int(query.get("limit") or 200))))
@@ -143,6 +146,39 @@ def dispatch(handler, parsed, method):
             call = theater_store.save_label(db, m.group(1), user, body.get("verdict", ""), body.get("tags"),
                                             body.get("note"), body.get("line"))
             return _json(handler, 200, call)
+    return _json(handler, 404, {"error": "not found"})
+
+
+_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _day(query, key):
+    value = query.get(key) or llm_ledger.bj_today()
+    if not _DAY.fullmatch(value):
+        raise ValueError("日期格式应为 YYYY-MM-DD")
+    return value
+
+
+def _cost_api(handler, name, query):
+    """The cost overview (`?tab=cost`): read-only views of the ledger."""
+    dev = query.get("dev") if query.get("dev") in ("0", "1", "all") else "0"
+    with closing(llm_ledger.connect()) as db:
+        if name == "summary":
+            return _json(handler, 200, llm_ledger.summary(db, max(7, min(90, int(query.get("days") or 30))), dev))
+        if name == "kinds":
+            start, end = _day(query, "start"), _day(query, "end")
+            if start > end:
+                raise ValueError("开始日期晚于结束日期")
+            return _json(handler, 200, llm_ledger.kinds(db, start, end, dev))
+        if name == "players":
+            return _json(handler, 200, llm_ledger.players(db, _day(query, "day"), dev))
+        if name == "timeline":
+            user = query.get("user_id") or ""
+            if not user or len(user) > 120:
+                raise ValueError("需要玩家 id")
+            return _json(handler, 200, llm_ledger.timeline(db, user, _day(query, "day")))
+        if name == "anomalies":
+            return _json(handler, 200, {"items": llm_ledger.anomalies(db, _day(query, "day"), dev)})
     return _json(handler, 404, {"error": "not found"})
 
 

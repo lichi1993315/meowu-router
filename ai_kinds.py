@@ -86,8 +86,11 @@ def player_said(kind, body):
     return "", ""
 
 
-def classify(body, path=""):
-    """(area, kind, version) of a non-theater call this board keeps, or None (another feature, or not sampled)."""
+def classify(body, path="", sample=True):
+    """(area, kind, version) of a non-theater call this board keeps, or None (another feature, or not sampled).
+
+    `sample=False` names every call (the cost ledger counts them all); the review board keeps only a sample.
+    """
     if not isinstance(body, dict):
         return None
     key = str(body.get("prompt_cache_key") or "")
@@ -112,7 +115,7 @@ def classify(body, path=""):
     else:
         kind, version = "other", re.sub(r"[0-9a-f]{12,}", "…", key)[:60]
     area = AREA_OF[kind]
-    if area == "background" and not sampled(path):
+    if sample and area == "background" and not sampled(path):
         return None
     return area, kind, version
 

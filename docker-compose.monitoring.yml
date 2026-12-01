@@ -129,6 +129,7 @@ services:
     environment:
       - BUG_FEISHU_URL=https://meowjito.feishu.cn/base/FgW7bNZdOai6JrsSY2acJuFpnwh?table=tblqz7ZPb4oWHLKK
       - THEATER_DB=/app/data/theater_monitor.sqlite3
+      - LEDGER_DB=/app/data/llm_ledger.sqlite3
       - ADMIN_PORT=9095
       - DB_PATH=/app/data/conversations.db
       - OUTPUT_DIR=/app/output
@@ -166,7 +167,8 @@ services:
     logging: *default-logging
     restart: unless-stopped
 
-  # AI 调用监控台：每分钟把 output/ 里新的小剧场、玩家对话和抽样的后台调用抄进 theater_monitor.sqlite3（不随日志清理删除）
+  # AI 调用监控台：每分钟把 output/ 里新的小剧场、玩家对话和抽样的后台调用抄进 theater_monitor.sqlite3（不随日志清理删除），
+  # 同时把每一次调用记进成本账本 llm_ledger.sqlite3（含 NAS 同步来的 catgen 订单），发异常告警和每日成本日报到飞书
   theater-ingest:
     build:
       context: .
@@ -175,7 +177,14 @@ services:
       - ./data:/app/data
       - ./output:/app/output:ro
     environment:
+      # 只取发飞书要用的三项（compose 从 .env 读取），不把模型和存储密钥带进这个容器
+      FEISHU_BOT_API_KEY: ${FEISHU_BOT_API_KEY:-}
+      FEISHU_BOT_API_SECRET: ${FEISHU_BOT_API_SECRET:-}
+      FEISHU_CHAT_ID: ${FEISHU_CHAT_ID:-}
       THEATER_DB: /app/data/theater_monitor.sqlite3
+      LEDGER_DB: /app/data/llm_ledger.sqlite3
+      CONVERSATIONS_DB: /app/data/conversations.db
+      CATGEN_COSTS: /app/data/catgen_costs.jsonl
       OUTPUT_DIR: /app/output
     command: ["python", "-u", "theater_ingest.py", "--watch", "60"]
     logging: *default-logging

@@ -770,3 +770,50 @@ button.kwr:hover{background:var(--s3)}
   .meta{grid-template-columns:repeat(3,minmax(0,max-content))}
   .A-top .sync{display:none}
 }
+
+/* ───────── 成本总览（?tab=cost） ───────── */
+.A[data-tab=cost] .areas{opacity:.45;transition:opacity .2s}
+.A[data-tab=cost] .areas:hover{opacity:1}
+#cost.busy{opacity:.55;transition:opacity .2s}
+.st-cost{padding-bottom:40px}
+.st-cost .panel{margin-bottom:18px}
+.st-cost .panel h4{display:flex;align-items:center;gap:6px}
+.st-cost .kpi.hero b{color:var(--gold)}
+.st-cost [data-num].bump{display:inline-block;animation:bump .4s var(--ui-in)}
+.seg-switch.sm button{padding:0 10px;height:26px;font-size:12px}
+.cnote{margin:-6px 0 14px;padding:8px 14px;border-radius:12px;background:var(--gold-bg);color:var(--gold);font-size:12.5px}
+.okc{color:var(--teal)}
+.strong{font-weight:700}
+.canom .ca{display:flex;align-items:center;gap:10px;padding:8px 12px;margin-top:6px;border-radius:12px;background:var(--s1);font-size:13px}
+.canom .ca i{flex:none;width:8px;height:8px;border-radius:50%;background:var(--gold)}
+.canom .ca-bad i{background:var(--seal);box-shadow:0 0 0 4px var(--seal-bg)}
+.canom .ca span{flex:1}
+.cchart{display:grid;grid-template-columns:repeat(var(--cols),minmax(0,1fr));gap:4px;height:220px;align-items:end;padding-top:22px}
+.ccol{position:relative;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:stretch;min-width:0}
+.cstack{display:flex;flex-direction:column-reverse;height:calc(100% - 34px);justify-content:flex-start;border-radius:6px 6px 2px 2px;overflow:hidden;background:var(--s1)}
+.cseg{display:block;background:var(--kc);opacity:.85;transform-origin:bottom;animation:cgrow .5s var(--ui-in) both;transition:opacity .15s}
+.cseg:hover{opacity:1}
+@keyframes cgrow{from{transform:scaleY(0)}to{transform:scaleY(1)}}
+.ccol .cv{font-size:11px;color:var(--t3);text-align:center;height:16px;font-variant-numeric:tabular-nums}
+.ccol .cd{font-size:10.5px;color:var(--t3);text-align:center;height:18px;line-height:18px;white-space:nowrap;overflow:hidden}
+.ccol.today .cd{color:var(--gold);font-weight:700}
+.ccol.today .cstack{outline:1px dashed rgba(240,201,90,.5);outline-offset:1px}
+.cann{position:absolute;top:-20px;left:50%;transform:translateX(-50%);color:var(--seal);font-size:11px;cursor:help}
+.clegend{display:flex;flex-wrap:wrap;gap:14px;margin-top:10px;font-size:12px;color:var(--t2)}
+.ct td{padding:9px 12px}
+.ct tr.vrow-a{cursor:pointer}
+.ct tr.vrow-a:hover td{background:var(--s3)}
+.ct tr.vrow-a.on td{background:var(--s3)}
+.cgrp{margin-left:8px;font-size:11.5px}
+.cdate{display:inline-flex;align-items:center;gap:6px;font-size:13px}
+.cdate em{font-style:normal;color:var(--gold);font-size:12px}
+.ctl td{background:var(--s1)!important;padding:0!important;white-space:normal}
+.ctl-in{padding:12px 16px}
+.ctl-h{font-size:12px;color:var(--t3);margin-bottom:8px}
+.ctl-rows{max-height:420px;overflow:auto}
+.ctl-r{display:grid;grid-template-columns:150px 150px minmax(0,1fr) 60px 70px 80px 70px;gap:10px;align-items:center;padding:4px 8px;border-radius:8px;font-size:12.5px;font-variant-numeric:tabular-nums}
+.ctl-r:nth-child(odd){background:rgba(255,255,255,.025)}
+.ctl-r.hot{background:var(--seal-bg)}
+.ctl-r .r{text-align:right}
+.ctl-r .bad{color:var(--seal)}
+.st-cost .badc{color:var(--seal)}

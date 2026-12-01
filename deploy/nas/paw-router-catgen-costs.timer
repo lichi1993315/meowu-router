@@ -1,0 +1,10 @@
+[Unit]
+Description=Send catgen per-order costs to the router every ten minutes
+
+[Timer]
+OnCalendar=*-*-* *:07/10:00
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

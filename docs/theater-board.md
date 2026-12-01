@@ -1,6 +1,6 @@
 # AI 调用监控台（/theater）
 
-`https://api.meowuisland.com/theater`：看线上 AI 调用的输入 prompt、输出、版本、玩家、耗时和成本，并人工打标。分三个区域：
+`https://api.meowuisland.com/theater`：看线上 AI 调用的输入 prompt、输出、版本、玩家、耗时和成本，并人工打标。打开默认是「成本」页（见文末 [成本总览](#成本总览tabcost)），审稿分三个区域：
 
 | 区域 | 内容 | 存多少 |
 | --- | --- | --- |
@@ -83,3 +83,42 @@ sudo docker compose -f docker-compose.monitoring.yml up -d --build developer-adm
 ```bash
 docker run --rm -v "$PWD":/w -w /w --entrypoint sh router-developer-admin -c 'pip install -q pytest; python -m pytest -q tests/test_theater_monitor.py tests/test_ai_calls.py'
 ```
+
+## 成本总览（`?tab=cost`）
+
+每一次 AI 调用都记一行账（不存正文），按人民币算钱，按北京时间切日。代码在 `llm_ledger.py`，数据在 `data/llm_ledger.sqlite3`。
+
+### 账从哪来
+
+| 来源 | 怎么进账 | 说明 |
+| --- | --- | --- |
+| router 的 Gemini 调用 | `theater-ingest` 每 60 秒扫 `output/`，**每一条**都记（后台生成不抽样），失败的（429 等）也记 | 原始日志在服务器上只留几小时（NAS 备份完就删），所以要靠这个循环及时读 |
+| 过去 30 天 | 第一次运行时从 `conversations.db` 补一次（`INSERT OR IGNORE`，不覆盖日志读到的） | 那张表没有模型列，按 `LLM_BACKFILL_MODEL`（默认 `gemini-3.5-flash-lite`）计价，`assumed_model=1`，页面上有提示 |
+| catgen（人物生成 / 猫皮生成） | NAS 上 `paw-router-catgen-costs.timer` 每 10 分钟跑 `deploy/nas/catgen_cost_sync.py --push`，经 SSH 原子替换 `data/catgen_costs.jsonl`，下一轮导入 | 成本用 catgen 自己算的 `metrics.estimatedCost.totalCny`（Codex token + Meowa 生图积分）；没存的老订单用 catgen 的 `summarizeJobMetrics` 现算，和 catgen 页面一致。IP、玩家名、账号 key 不离开 NAS |
+| Jev | 还没接 | 线上目前不调用 Jev；以后接进 router 后按 `provider=jev` 记 |
+
+- 价格在 `llm_ledger.PRICES`（带生效日期，改价不改历史）。没有价格的模型照样记账，`cost_cny` 为空，页面顶部和异常里都会提示。
+- 类别：先用小剧场和 `ai_kinds` 的 `prompt_cache_key` 规则，认不出再看强制的工具名（`TOOL_KIND`、猫的决策工具）。改了规则就把 `llm_ledger.CLASSIFIER` 加一。
+
+### 页面
+
+- 顶部数字：今日成本（和按目前速度估的全天）、昨日（比上周同日）、近 7 天日均、今日人均、今日调用和失败率、缓存命中率、Jev 接管次数。
+- 每日成本：7 / 30 / 90 天柱状图，按分组（玩家对话、小剧场、猫自己行动、后台记忆、岛屿日记、角色生成、其他）堆叠，▼ 标出改动日期（`llm_ledger.ANNOTATIONS`）。
+- 分类明细：今天 / 昨天 / 7 天 / 30 天，每类的调用、玩家、token、缓存率、成本、占比、单次成本、P50/P90 耗时、失败率、比上期。点一行跳到「调用」里看这一类的原文（后台生成只有抽样）。
+- 玩家消耗榜：某一天花得最多的 20 位；「每小时调用成本」只算 Gemini 调用，标红的多半是循环在空转。点一行展开当天流水，3 分钟内连续的同类调用合并成一行。
+- 正式版 / 开发版 / 全部 可切换，默认只看正式版。
+
+### 异常和飞书
+
+`theater-ingest` 每一轮都检查今天的异常，新出现的合成一条消息发到 `FEISHU_CHAT_ID`（同一条只发一次，记在 `alerts` 表）；每天 `LLM_COST_REPORT_HOUR`（默认 9 点）发前一天的成本日报。
+
+| 规则 | 阈值（环境变量） |
+| --- | --- |
+| 同一玩家、同一类别、同一小时调用过多 | `LLM_ALERT_LOOP_PER_HOUR`，默认 60 |
+| 某类今天的成本超过近 7 天日均的若干倍，且至少若干元 | `LLM_ALERT_SPIKE_RATIO` 2、`LLM_ALERT_SPIKE_MIN_CNY` 5 |
+| Gemini 单次输入过大 | `LLM_ALERT_BIG_INPUT`，默认 50,000 token |
+| 某类失败率过高（至少 20 次） | `LLM_ALERT_ERROR_RATE`，默认 0.2 |
+| 没有价格的模型 | 有就报 |
+| 按目前速度今天会超预算 | `LLM_DAILY_BUDGET_CNY`，默认 0 = 不设 |
+
+`LLM_COST_FEISHU=false` 可以关掉发送。第一次运行时补完历史，会把当时已有的异常记成「已发」，不会一上线就刷屏。

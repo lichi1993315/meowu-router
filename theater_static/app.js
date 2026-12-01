@@ -1,4 +1,4 @@
-/* AI 调用监控台 · 方案 A（深色三栏工作台）：小剧场 / 玩家对话 / 后台生成
+/* AI 调用监控台 · 方案 A（深色三栏工作台）：成本总览 / 小剧场 / 玩家对话 / 后台生成
  * 纯原生 JS，无构建；CSP script-src 'self'：不写内联脚本、不用 onclick、不 eval。
  */
 'use strict';
@@ -160,6 +160,7 @@
     selLine: null, ldraft: null,
     openSecs: {}, outMode: 'rd', openParams: false,
     stats: null, days: 7, statsTok: 0,
+    c: { days: 30, dev: '0', range: '7', day: bjDate(), sum: null, kinds: null, players: null, anom: null, open: null, tl: null, tok: 0, loaded: false },
     syncedAt: null,
   };
 
@@ -189,7 +190,12 @@
   /* ───────── 地址栏：筛选 + 选中的调用 ───────── */
   function readUrl() {
     const p = new URLSearchParams(location.search);
-    S.tab = p.get('tab') === 'stats' ? 'stats' : 'calls';
+    const hashCall = /^[0-9a-f]{16}$/.test(location.hash.slice(1));
+    S.tab = p.get('tab') === 'stats' ? 'stats' : p.get('tab') === 'cost' || (!p.has('tab') && !p.has('area') && !hashCall) ? 'cost' : 'calls';
+    if (['7', '30', '90'].includes(p.get('cdays'))) S.c.days = +p.get('cdays');
+    if (['0', '1', 'all'].includes(p.get('cdev'))) S.c.dev = p.get('cdev');
+    if (['today', 'yesterday', '7', '30'].includes(p.get('crange'))) S.c.range = p.get('crange');
+    if (/^\d{4}-\d{2}-\d{2}$/.test(p.get('cday') || '')) S.c.day = p.get('cday');
     S.area = AREA_IDS.includes(p.get('area')) ? p.get('area') : 'theater';
     S.tags = tagsFor(S.area);
     for (const k of FILTER_KEYS) S.f[k] = p.get(k) || '';
@@ -200,6 +206,15 @@
   function writeUrl() {
     const p = new URLSearchParams();
     if (S.tab === 'stats') p.set('tab', 'stats');
+    if (S.tab === 'cost') {
+      p.set('tab', 'cost');
+      if (S.c.days !== 30) p.set('cdays', S.c.days);
+      if (S.c.dev !== '0') p.set('cdev', S.c.dev);
+      if (S.c.range !== '7') p.set('crange', S.c.range);
+      if (S.c.day !== bjDate()) p.set('cday', S.c.day);
+      history.replaceState(null, '', location.pathname + '?' + p.toString());
+      return;
+    }
     p.set('area', S.area);
     for (const k of FILTER_KEYS) if (k !== 'date' && S.f[k]) p.set(k, S.f[k]);
     p.set('date', S.f.date || 'all');
@@ -246,7 +261,7 @@
       <header class="A-top">
         <div class="A-logo"><span class="paw">✦</span>AI 调用监控台<small>喵呜岛 · LLM 调用审阅</small></div>
         <nav class="areas" id="areas">${AREAS.map((a) => `<button data-area="${a.id}" class="ar-${a.id}">${ICON[a.id]}<b>${a.name}</b><span class="n" data-acnt="${a.id}"></span></button>`).join('')}</nav>
-        <nav class="tabs" id="tabs"><button data-tab="calls">调用</button><button data-tab="stats">统计</button></nav>
+        <nav class="tabs" id="tabs"><button data-tab="cost">成本</button><button data-tab="calls">调用</button><button data-tab="stats">统计</button></nav>
         <span class="sp"></span>
         <span class="sync" id="sync"></span>
         <button class="iconbtn" data-refresh title="立即刷新">${ICON.refresh}</button>
@@ -260,7 +275,7 @@
     $$('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === S.tab));
     $$('#areas button').forEach((b) => b.classList.toggle('on', b.dataset.area === S.area));
     const A = $('#A');
-    if (A) A.dataset.area = S.area;
+    if (A) { A.dataset.area = S.area; A.dataset.tab = S.tab; }
   }
   function renderAreaCounts() {
     $$('[data-acnt]').forEach((n) => {
@@ -276,6 +291,10 @@
   function renderView() {
     renderTabs();
     const v = $('#view');
+    if (S.tab === 'cost') {
+      v.innerHTML = `<div class="A-stats fade"><section class="A-col"><div class="scroll" id="cost">${S.c.loaded ? costHTML() : loadingBlock('正在汇总成本…')}</div></section></div>`;
+      return;
+    }
     if (S.tab === 'stats') {
       v.innerHTML = `<div class="A-stats fade"><section class="A-col"><div class="scroll" id="stats">${S.stats ? statsHTML() : loadingBlock('正在汇总统计…')}</div></section></div>`;
       return;
@@ -1580,10 +1599,173 @@
       ${panels}</div>`;
   }
 
+
+  /* ═════════════ 成本总览 ═════════════ */
+  const GROUP_COL = { chat: '#7ecbc6', theater: '#b7a6ea', auto: '#8fd3ea', memory: '#9fd6a6', diary: '#e8c89a', gen: '#f2a0b6', other: '#877b65' };
+  const GROUP_ORDER = ['chat', 'theater', 'auto', 'memory', 'diary', 'gen', 'other'];
+  // 能在「调用」里看原文的类别 → 所在区域
+  const KIND_AREA = { cat_reply: 'chat', cat_act: 'chat', resident: 'chat', station: 'chat', cat_auto: 'background', episode: 'background',
+    reflection: 'background', diary: 'background', live: 'theater', recap: 'theater', guess: 'theater', writer: 'theater', polish: 'theater',
+    director: 'theater', impression: 'theater' };
+  const yen2 = (v) => (v == null ? '—' : '¥' + Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+  const yenUnit = (v) => (v == null ? '未定价' : v >= 1 ? yen2(v) : '¥' + Number(v).toFixed(4));
+  const tok = (n) => (n == null ? '—' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n));
+  const change = (now, before) => {
+    if (!before) return null;
+    return Math.round(((now - before) / before) * 100);
+  };
+  const changeTag = (c, label) => (c == null ? `<small>${label}没有数据</small>` : `<small class="${c > 0 ? 'dn' : 'up'}">${label} ${c > 0 ? '+' : ''}${c}%</small>`);
+  function costRange() {
+    const today = bjDate();
+    if (S.c.range === 'today') return [today, today];
+    if (S.c.range === 'yesterday') { const y = shiftDate(today, -1); return [y, y]; }
+    return [shiftDate(today, -(+S.c.range - 1)), today];
+  }
+  async function loadCost(quiet) {
+    const t = ++S.c.tok;
+    const el0 = $('#cost');
+    if (el0 && S.c.loaded && !quiet) el0.classList.add('busy');
+    const dev = 'dev=' + S.c.dev;
+    const [start, end] = costRange();
+    try {
+      const [sum, kinds, players, anom] = await Promise.all([
+        api(`cost/summary?days=${S.c.days}&${dev}`), api(`cost/kinds?start=${start}&end=${end}&${dev}`),
+        api(`cost/players?day=${S.c.day}&${dev}`), api(`cost/anomalies?day=${bjDate()}&${dev}`)]);
+      if (t !== S.c.tok) return;
+      const first = !S.c.loaded;
+      Object.assign(S.c, { sum, kinds, players, anom: anom.items, loaded: true });
+      S.syncedAt = new Date().toISOString(); renderSync();
+      const el = $('#cost');
+      if (el && S.tab === 'cost') {
+        const top = el.scrollTop;
+        el.innerHTML = costHTML();
+        el.scrollTop = top;
+        if (!first) $$('[data-num]', el).forEach((n) => { if (n.dataset.num !== (S.c.prevNums || {})[n.dataset.k]) { n.classList.remove('bump'); void n.offsetWidth; n.classList.add('bump'); } });
+        S.c.prevNums = Object.fromEntries($$('[data-num]', el).map((n) => [n.dataset.k, n.dataset.num]));
+      }
+    } catch (e) {
+      const el = $('#cost');
+      if (el && !S.c.loaded) el.innerHTML = `<div class="mid-empty pop">${stageArt('c')}<h2>成本读取失败</h2><p>${esc(e.message)}</p></div>`;
+      if (!quiet) toast('成本读取失败：' + e.message, 'err');
+    } finally {
+      const el = $('#cost');
+      if (el && t === S.c.tok) el.classList.remove('busy');
+    }
+  }
+  async function toggleTimeline(user, T) {
+    if (S.c.open === user) {
+      const box = $('.ctl');
+      popOut(box, () => { S.c.open = null; S.c.tl = null; const el = $('#cost'); if (el) el.innerHTML = costHTML(); });
+      return;
+    }
+    S.c.open = user; S.c.tl = null;
+    const el = $('#cost');
+    if (el) { const top = el.scrollTop; el.innerHTML = costHTML(); el.scrollTop = top; }
+    try {
+      const tl = await api(`cost/timeline?user_id=${encodeURIComponent(user)}&day=${S.c.day}`);
+      if (S.c.open !== user) return;
+      S.c.tl = tl;
+      const box = $('.ctl');
+      if (box) { box.outerHTML = timelineHTML(); }
+    } catch (e) { refuse(T); toast('流水读取失败：' + e.message, 'err'); }
+  }
+  function timelineHTML() {
+    if (!S.c.tl) return `<tr class="ctl"><td colspan="7">${loadingBlock('正在读取这位玩家的调用流水…')}</td></tr>`;
+    const calls = S.c.tl.calls || [];
+    // 同一类连续调用合并成一行：循环空转一眼能看出来
+    const runs = [];
+    for (const c of calls) {
+      const last = runs[runs.length - 1];
+      if (last && last.kind === c.kind && new Date(c.at) - new Date(last.to) < 180e3) { last.n++; last.to = c.at; last.cost += c.cost_cny || 0; last.inp += c.input_tokens || 0; last.err += c.status === 'ok' ? 0 : 1; }
+      else runs.push({ kind: c.kind, name: c.name, group: c.group, from: c.at, to: c.at, n: 1, cost: c.cost_cny || 0, inp: c.input_tokens || 0, err: c.status === 'ok' ? 0 : 1, tool: c.tool });
+    }
+    const shown = runs.slice(0, 300);
+    return `<tr class="ctl"><td colspan="7"><div class="ctl-in unfold"><div class="ctl-h">${num(calls.length)} 次调用 · 连续 3 分钟内的同类调用合并成一行</div>
+      <div class="ctl-rows">${shown.map((r) => `<div class="ctl-r${r.n >= 10 ? ' hot' : ''}"><span class="mono dim">${bjTime(r.from)}${r.n > 1 ? ' – ' + bjTime(r.to) : ''}</span>
+        <span class="kd" style="--kc:${GROUP_COL[r.group] || '#877b65'}"><i></i>${esc(r.name)}</span><span class="mono dim ell">${esc(r.tool || '')}</span>
+        <b>${r.n > 1 ? '× ' + r.n : ''}</b><span class="r">${tok(r.inp)}</span><span class="r">${yenUnit(r.cost)}</span><span class="r${r.err ? ' bad' : ' dim'}">${r.err ? r.err + ' 失败' : ''}</span></div>`).join('')}
+      ${runs.length > shown.length ? `<div class="dim">还有 ${runs.length - shown.length} 段没显示</div>` : ''}</div></div></td></tr>`;
+  }
+  function costHTML() {
+    const s = S.c.sum, k = S.c.kinds, pl = S.c.players;
+    if (!s || !k || !pl) return loadingBlock('正在汇总成本…');
+    const K = s.kpi, t = K.today, y = K.yesterday;
+    const kpi = (label, value, sub, key, cls = '') => `<div class="kpi ${cls}"><label>${label}</label><b data-num="${esc(value)}" data-k="${key}">${value}</b>${sub}</div>`;
+    const errRate = t.n ? Math.round((t.errors / t.n) * 1000) / 10 : null;
+    const kpis = [
+      kpi('今日成本', yen2(t.cost), `<small>按目前速度全天约 ${yen2(K.projected_today)}${s.budget ? ' · 预算 ' + yen2(s.budget) : ''}</small>`, 'today', 'hero'),
+      kpi('昨日成本', yen2(y.cost), changeTag(change(y.cost, K.yesterday_week_ago.cost), '比上周同日'), 'y'),
+      kpi('近 7 天日均', yen2(K.avg7), '<small>不含今天</small>', 'avg'),
+      kpi('人均成本（今日）', t.users ? yen2(t.cost / t.users) : '—', `<small>${num(t.users)} 位玩家有调用</small>`, 'per'),
+      kpi('今日调用', num(t.n), `<small class="${errRate > 3 ? 'dn' : ''}">失败率 ${errRate == null ? '—' : errRate + '%'}</small>`, 'n'),
+      kpi('缓存命中率', t.inp ? Math.round((t.cached / t.inp) * 1000) / 10 + '%' : '—', `<small>Jev 接管 ${num(t.jev)} 次</small>`, 'cache'),
+    ];
+    const anom = S.c.anom || [];
+    const anomHTML = anom.length ? `<div class="panel canom pop"><h4>今天的异常<small>${anom.length} 条 · 新出现的会发到飞书</small></h4>${anom.map((a) => `<div class="ca ca-${a.level}"><i></i><span>${esc(a.text)}</span>${a.user_id ? `<button class="chipbtn" data-cuser="${esc(a.user_id)}" title="看这位玩家今天的调用流水">${esc(shortId(a.user_id))}</button>` : ''}</div>`).join('')}</div>` : '';
+    const notes = [];
+    if (s.assumed) notes.push(`${s.assumed.from} – ${s.assumed.to} 有一部分数据是从 conversations.db 补回来的，那时没有记模型，按 gemini-3.5-flash-lite 计价。`);
+    for (const u of s.unpriced || []) notes.push(`模型「${esc(u.model || '空')}」（${esc(u.provider)}）有 ${num(u.n)} 次调用没有价格，成本暂按 0 计，需要补价格表。`);
+    // 每日柱状图：按分组堆叠
+    const max = Math.max(1, ...s.daily.map((d) => d.cost));
+    const ann = Object.fromEntries((s.annotations || []).map((a) => [a.day, a.text]));
+    const bars = s.daily.map((d) => {
+      const segs = GROUP_ORDER.filter((g) => d.groups[g] > 0).map((g) => `<span class="cseg" style="--kc:${GROUP_COL[g]};height:${(d.groups[g] / max) * 100}%" data-tip="${d.day} · ${esc(s.groups[g])}：${yen2(d.groups[g])}（${Math.round((d.groups[g] / d.cost) * 100)}%）"></span>`).join('');
+      return `<div class="ccol${d.day === s.today ? ' today' : ''}" data-tip="${d.day}：${yen2(d.cost)} · ${num(d.n)} 次 · ${num(d.users)} 位玩家">
+        ${ann[d.day] ? `<span class="cann" data-tip="${d.day}：${esc(ann[d.day])}">▼</span>` : ''}<span class="cv">${d.cost >= 1 ? Math.round(d.cost) : ''}</span>
+        <div class="cstack">${segs}</div><span class="cd">${d.day.slice(5)}</span></div>`;
+    }).join('');
+    const legend = GROUP_ORDER.map((g) => `<span class="kd" style="--kc:${GROUP_COL[g]}"><i></i>${esc(s.groups[g])}</span>`).join('');
+    // 分类明细
+    const rangeName = { today: '今天', yesterday: '昨天', 7: '近 7 天', 30: '近 30 天' }[S.c.range];
+    const rows = (k.kinds || []).map((x) => {
+      const c = change(x.cost, x.prev_cost);
+      const er = x.n ? Math.round((x.errors / x.n) * 1000) / 10 : 0;
+      const ver = (k.versions || []).filter((v) => v.kind === x.kind);
+      return `<tr class="vrow-a" data-ckind="${esc(x.kind)}" title="${esc(KIND_AREA[x.kind] ? '点击查看这一类的调用原文' : '这一类只记成本')}${ver.length ? '\n版本：' + ver.slice(0, 6).map((v) => (v.version || '未标版本') + ' · ' + v.model + ' · ' + yen2(v.cost)).join('\n') : ''}">
+        <td><span class="kd" style="--kc:${GROUP_COL[x.group] || '#877b65'}"><i></i>${esc(x.name)}</span><span class="dim cgrp">${esc(x.group_name)}</span></td>
+        <td class="r">${num(x.n)}</td><td class="r">${num(x.users)}</td><td class="r">${x.users ? (x.n / x.users).toFixed(1) : '—'}</td>
+        <td class="r">${tok(x.inp)}</td><td class="r">${tok(x.out)}</td><td class="r">${x.inp ? Math.round((x.cached / x.inp) * 100) + '%' : '—'}</td>
+        <td class="r strong">${yen2(x.cost)}${x.unpriced ? `<span class="badc" data-tip="${x.unpriced} 次没有价格"> *</span>` : ''}</td>
+        <td><span class="bar"><span class="tr"><span class="fl" style="width:${Math.max(1, x.share * 100)}%;background:${GROUP_COL[x.group] || '#877b65'}"></span></span><b>${Math.round(x.share * 1000) / 10}%</b></span></td>
+        <td class="r">${yenUnit(x.n ? x.cost / x.n : null)}</td><td class="r">${secs(x.p50_ms)}<span class="dim"> / ${secs(x.p90_ms)}</span></td>
+        <td class="r${er > 3 ? ' badc' : ''}">${er}%</td><td class="r ${c == null ? 'dim' : c > 0 ? 'badc' : 'okc'}">${c == null ? '新' : (c > 0 ? '+' : '') + c + '%'}</td></tr>`;
+    }).join('');
+    const kindTable = rows ? `<table class="vt ct"><thead><tr><th>类别</th><th class="r">调用</th><th class="r">玩家</th><th class="r">人均次数</th><th class="r">输入 token</th><th class="r">输出 token</th><th class="r">缓存率</th><th class="r">成本</th><th>占比</th><th class="r">单次成本</th><th class="r">P50 / P90 耗时</th><th class="r">失败率</th><th class="r">比上期</th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<div class="empty-hint">${rangeName}没有调用。</div>`;
+    // 玩家消耗榜
+    const per = (pl.players || []).map((p) => p.per_hour).sort((a, b) => a - b);
+    const hotLine = Math.max(2, (per[Math.floor(per.length / 2)] || 0) * 4);
+    const today = bjDate();
+    const dayTag = S.c.day === today ? '今天' : S.c.day === shiftDate(today, -1) ? '昨天' : '';
+    const prow = (pl.players || []).map((p) => `<tr class="vrow-a${S.c.open === p.user_id ? ' on' : ''}" data-cuser="${esc(p.user_id)}" title="点击展开这位玩家当天的调用流水">
+        <td><span class="mono">${esc(shortId(p.user_id))}</span></td><td class="dim ell" style="max-width:180px">${esc((p.clients || '').split(',').map(prettyClient).join('、'))}</td>
+        <td class="r">${num(p.n)}</td><td class="r strong">${yen2(p.cost)}</td>
+        <td class="r${p.per_hour > hotLine ? ' badc' : ''}" data-tip="只算 Gemini 调用：第一次到最后一次之间 ${p.hours.toFixed(1)} 小时（人物生成按单计，不算进来）">${p.per_hour ? yen2(p.per_hour) + '/时' : '—'}</td>
+        <td><div class="ttop">${p.top.map((x) => `<span>${esc(x.name)}<b>${yen2(x.cost)}</b></span>`).join('')}</div></td>
+        <td class="r dim">${bjTime(p.first)} – ${bjTime(p.last)}</td></tr>${S.c.open === p.user_id ? timelineHTML() : ''}`).join('');
+    const ptable = prow ? `<table class="vt ct"><thead><tr><th>玩家</th><th>客户端</th><th class="r">调用</th><th class="r">成本</th><th class="r">每小时调用成本</th><th>花得最多的类别</th><th class="r">时间段</th></tr></thead><tbody>${prow}</tbody></table>`
+      : `<div class="empty-hint">这一天没有调用。</div>`;
+    return `<div class="${S.c.prevNums ? '' : 'fade '}st-cost">
+      <div class="st-head"><div><h2><span class="sti">¥</span>AI 成本总览</h2><p>走 router 的每一次 Gemini 调用 + NAS 上的人物 / 猫皮生成订单；人民币，按北京时间切日，约 1 分钟延迟。</p></div><span class="sp"></span>
+        <div class="seg-switch">${[['0', '正式版'], ['1', '开发版'], ['all', '全部']].map(([v, n]) => `<button data-cdev="${v}" class="${S.c.dev === v ? 'on' : ''}">${n}</button>`).join('')}</div></div>
+      ${notes.map((n) => `<div class="cnote">${n}</div>`).join('')}
+      <div class="kpis">${kpis.join('')}</div>
+      ${anomHTML}
+      <div class="panel cchart-p"><h4>每日成本<small>按类别分组堆叠 · ▼ 是改动日期</small><span class="sp"></span>
+        <span class="seg-switch sm">${[7, 30, 90].map((d) => `<button data-cdays="${d}" class="${S.c.days === d ? 'on' : ''}">${d} 天</button>`).join('')}</span></h4>
+        <div class="cchart" style="--cols:${s.daily.length}">${bars}</div><div class="clegend">${legend}</div></div>
+      <div class="panel"><h4>分类明细<small>${rangeName} · 合计 ${yen2(k.total)} · 「比上期」对比前 ${k.prev[0]} – ${k.prev[1]}</small><span class="sp"></span>
+        <span class="seg-switch sm">${[['today', '今天'], ['yesterday', '昨天'], ['7', '7 天'], ['30', '30 天']].map(([v, n]) => `<button data-crange="${v}" class="${S.c.range === v ? 'on' : ''}">${n}</button>`).join('')}</span></h4>${kindTable}</div>
+      <div class="panel"><h4>玩家消耗榜<small>当天花得最多的 20 位 · 每小时成本标红的多半是循环在空转</small><span class="sp"></span>
+        <span class="cdate"><button class="dnav" data-cdshift="-1" title="前一天">‹</button><b>${S.c.day}</b><em>${dayTag}</em><button class="dnav" data-cdshift="1" title="后一天"${S.c.day >= today ? ' aria-disabled="true"' : ''}>›</button></span></h4>${ptable}</div>
+    </div>`;
+  }
+
   /* ═════════════ 事件 ═════════════ */
   let qTimer = null;
-  const SEL = '[data-tab],[data-refresh],[data-fv],[data-fd],[data-ferr],[data-dshift],[data-dall],[data-fclear],[data-clearuser],.card[data-id],[data-goto],[data-copy],[data-copylink],[data-onlyuser],[data-sec],[data-secall],[data-om],[data-params],.ln,[data-v],[data-tag],[data-ltag],[data-lsave],[data-lclose],[data-ldel],[data-jump],[data-days],[data-statver],button[data-area],[data-fflag],[data-fkw],[data-clearkw],[data-statkw],[data-statq]';
+  const SEL = '[data-tab],[data-refresh],[data-fv],[data-fd],[data-ferr],[data-dshift],[data-dall],[data-fclear],[data-clearuser],.card[data-id],[data-goto],[data-copy],[data-copylink],[data-onlyuser],[data-sec],[data-secall],[data-om],[data-params],.ln,[data-v],[data-tag],[data-ltag],[data-lsave],[data-lclose],[data-ldel],[data-jump],[data-days],[data-statver],button[data-area],[data-fflag],[data-fkw],[data-clearkw],[data-statkw],[data-statq],[data-cdays],[data-cdev],[data-crange],[data-cdshift],[data-cuser],[data-ckind]';
   function setArea(area) {
+    if (S.tab === 'cost' && AREA_IDS.includes(area)) { S.tab = 'calls'; if (area === S.area) { writeUrl(); renderView(); loadList(false); return; } }
     if (area === S.area || !AREA_IDS.includes(area)) return;
     if (noteTimer) saveLabel();
     S.area = area; S.tags = tagsFor(area);
@@ -1619,8 +1801,23 @@
       if (S.tab !== d.tab) {
         if (noteTimer) saveLabel();
         S.tab = d.tab; writeUrl(); renderView();
-        if (S.tab === 'stats') loadStats(); else if (!S.listLoaded) loadList(); else loadList(true);
+        if (S.tab === 'cost') loadCost(); else if (S.tab === 'stats') loadStats(); else if (!S.listLoaded) loadList(); else loadList(true);
       }
+      return;
+    }
+    if (d.cdays) { S.c.days = +d.cdays; writeUrl(); loadCost(); return; }
+    if (d.cdev != null) { S.c.dev = d.cdev; S.c.open = null; S.c.tl = null; writeUrl(); loadCost(); return; }
+    if (d.crange) { S.c.range = d.crange; writeUrl(); loadCost(); return; }
+    if (d.cdshift) { const nd = shiftDate(S.c.day, +d.cdshift); if (nd > bjDate()) { refuse(T); return; } S.c.day = nd; S.c.open = null; S.c.tl = null; writeUrl(); loadCost(); return; }
+    if (d.cuser) { toggleTimeline(d.cuser, T); return; }
+    if (d.ckind) {
+      const area = KIND_AREA[d.ckind];
+      if (!area) { refuse(T); toast('这一类没有存原文，只能看成本'); return; }
+      for (const k of FILTER_KEYS) S.f[k] = '';
+      S.area = area; S.tags = tagsFor(area); S.f.kind = d.ckind; S.f.date = S.c.range === 'yesterday' ? shiftDate(bjDate(), -1) : S.c.range === 'today' ? bjDate() : '';
+      S.tab = 'calls'; S.items = []; S.listLoaded = false; S.facets = null; S.stats = null;
+      writeUrl(); renderView(); loadFacets(); loadList();
+      if (area === 'background') toast('后台生成只抽样保存了一部分原文');
       return;
     }
     if (d.refresh != null) { T.classList.remove('spin'); void T.offsetWidth; T.classList.add('spin'); refresh(false); return; }
@@ -1756,6 +1953,7 @@
 
   /* ───────── 刷新 ───────── */
   function refresh(quiet) {
+    if (S.tab === 'cost') return loadCost(true);
     loadFacets();
     if (S.tab === 'stats') return loadStats();
     return loadList(quiet);
@@ -1769,6 +1967,7 @@
   renderView();
   writeUrl();
   loadFacets();
-  if (S.tab === 'stats') loadStats();
+  if (S.tab === 'cost') loadCost();
+  else if (S.tab === 'stats') loadStats();
   else loadList(false).then(() => { if (S.sel) select(S.sel); });
 })();

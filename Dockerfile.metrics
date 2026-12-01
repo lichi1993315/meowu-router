@@ -49,5 +49,5 @@ COPY tools/telemetry_database.py /app/tools/telemetry_database.py
 COPY bug_store.py bug_ingest.py bug_views.py bug_feishu.py bug_tasks.py /app/
 
 # AI-call review board (/theater: theater, player chats, sampled background writing) and its log importer.
-COPY theater_store.py ai_kinds.py theater_ingest.py theater_views.py /app/
+COPY theater_store.py ai_kinds.py theater_ingest.py theater_views.py llm_ledger.py /app/
 COPY theater_static /app/theater_static
