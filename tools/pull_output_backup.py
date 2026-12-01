@@ -1,4 +1,5 @@
-"""Back up the router's raw output logs to this (work) machine; run every 30 minutes by the task scheduler.
+"""Back up the router's raw output logs to the NAS; run every 10 minutes by its systemd user timer
+(deploy/nas/paw-router-output-logs.*, next to the other router archives in /home/pc/hdd/router-archive).
 
 1. ask the server which logs are not backed up yet (output_backup.py pending: path, size, mtime, SHA-256),
 2. copy them in one tar.gz over ssh into <dest>/<YYYY>/<MM>/output-<Beijing time>.tar.gz,
@@ -7,7 +8,7 @@
 
 An interrupted run leaves no receipt, so the files stay on the server and are copied again next time.
 
-    python tools/pull_output_backup.py [--dest D:/router-log-backup] [--host aliyun-us]
+    python3 tools/pull_output_backup.py [--dest /home/pc/hdd/router-archive/output-logs] [--host paw-router-analytics]
 """
 import argparse
 import hashlib
@@ -15,18 +16,19 @@ import json
 import os
 import subprocess
 import sys
+import shutil
 import tarfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REMOTE = "/root/develop/router"
+MIN_FREE = 20 * 1024 ** 3  # same floor as the NAS's other router archives
 BEIJING = timezone(timedelta(hours=8))
 
 
 def ssh(host, command, data=None):
     r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", host, command],
-                       input=data, capture_output=True, timeout=1800,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # no console flash under pythonw
+                       input=data, capture_output=True, timeout=1800)
     if r.returncode != 0:
         raise RuntimeError(f"ssh {command[:60]!r} failed: {r.stderr.decode(errors='replace')[:400]}")
     return r.stdout
@@ -34,8 +36,7 @@ def ssh(host, command, data=None):
 
 def log(dest, message):
     line = f"{datetime.now(BEIJING):%Y-%m-%d %H:%M:%S} {message}"
-    if sys.stdout:  # pythonw has none
-        print(line, flush=True)
+    print(line, flush=True)
     with open(dest / "pull.log", "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
@@ -78,19 +79,28 @@ def pull_once(host, dest, limit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--dest", default=os.getenv("ROUTER_BACKUP_DIR", "D:/router-log-backup"))
-    parser.add_argument("--host", default=os.getenv("ROUTER_BACKUP_HOST", "aliyun-us"))
+    parser.add_argument("--dest", default=os.getenv("ROUTER_BACKUP_DIR", "/home/pc/hdd/router-archive/output-logs"))
+    parser.add_argument("--host", default=os.getenv("ROUTER_BACKUP_HOST", "paw-router-analytics"))
     parser.add_argument("--limit", type=int, default=5000, help="logs per batch")
     args = parser.parse_args()
     dest = Path(args.dest)
     dest.mkdir(parents=True, exist_ok=True)
-    try:
-        for _ in range(20):  # a backlog after the machine was off comes down in batches
-            if pull_once(args.host, dest, args.limit) < args.limit:
-                break
-    except Exception as exc:  # the task scheduler shows the exit code; the reason goes to pull.log
-        log(dest, f"FAILED: {exc}")
-        sys.exit(1)
+    import fcntl  # the NAS is Linux; one run at a time
+    with open(dest / ".lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another backup run is active", flush=True)
+            return
+        try:
+            if shutil.disk_usage(dest).free < MIN_FREE:
+                raise RuntimeError("backup disk below 20 GiB free")
+            for _ in range(20):  # a backlog after the NAS was off comes down in batches
+                if pull_once(args.host, dest, args.limit) < args.limit:
+                    break
+        except Exception as exc:  # systemd shows the failure; the reason also goes to pull.log
+            log(dest, f"FAILED: {exc}")
+            sys.exit(1)
 
 
 if __name__ == "__main__":

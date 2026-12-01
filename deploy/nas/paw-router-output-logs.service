@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up PawFishing Router raw output logs to the NAS (docs/output-backup.md)
+RequiresMountsFor=/home/pc/hdd/router-archive
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/pc/hdd/develop/meowu-router-log-backup
+ExecStart=/usr/bin/python3 -u tools/pull_output_backup.py --dest /home/pc/hdd/router-archive/output-logs --host paw-router-analytics
+TimeoutStartSec=60min
+UMask=0077
