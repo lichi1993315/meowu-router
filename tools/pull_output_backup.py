@@ -25,7 +25,8 @@ BEIJING = timezone(timedelta(hours=8))
 
 def ssh(host, command, data=None):
     r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", host, command],
-                       input=data, capture_output=True, timeout=1800)
+                       input=data, capture_output=True, timeout=1800,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # no console flash under pythonw
     if r.returncode != 0:
         raise RuntimeError(f"ssh {command[:60]!r} failed: {r.stderr.decode(errors='replace')[:400]}")
     return r.stdout
@@ -33,7 +34,8 @@ def ssh(host, command, data=None):
 
 def log(dest, message):
     line = f"{datetime.now(BEIJING):%Y-%m-%d %H:%M:%S} {message}"
-    print(line, flush=True)
+    if sys.stdout:  # pythonw has none
+        print(line, flush=True)
     with open(dest / "pull.log", "a", encoding="utf-8") as f:
         f.write(line + "\n")
 

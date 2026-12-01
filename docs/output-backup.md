@@ -25,11 +25,11 @@ ssh aliyun-us 'cd /root/develop/router && python3 output_backup.py status'
 ## 工作机上的计划任务
 
 ```powershell
-schtasks /Create /TN router-log-backup /SC MINUTE /MO 30 /TR "<python 路径> D:\develop\meowu-router\tools\pull_output_backup.py" /F
+schtasks /Create /TN router-log-backup /SC MINUTE /MO 30 /TR "C:\Python314\pythonw.exe D:\develop\meowu-router\tools\pull_output_backup.py" /F
 schtasks /Run /TN router-log-backup
 ```
 
-需要本机 `ssh aliyun-us` 免密可用。换备份位置用 `--dest` 或环境变量 `ROUTER_BACKUP_DIR`。
+用 `pythonw` 不弹窗。需要本机 `ssh aliyun-us` 免密可用（Windows 自带的 OpenSSH 读同一份 `~/.ssh/config`）。换备份位置用 `--dest` 或环境变量 `ROUTER_BACKUP_DIR`。
 
 ## 历史
 
