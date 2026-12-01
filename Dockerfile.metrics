@@ -47,3 +47,7 @@ COPY sqlite_runtime.py /app/
 COPY tools/telemetry_database.py /app/tools/telemetry_database.py
 
 COPY bug_store.py bug_ingest.py bug_views.py bug_feishu.py bug_tasks.py /app/
+
+# Little-theater LLM review board (/theater) and its log importer.
+COPY theater_store.py theater_ingest.py theater_views.py /app/
+COPY theater_static /app/theater_static

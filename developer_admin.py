@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import jieba
 
 import bug_views
+import theater_views
 
 PORT = int(os.getenv("ADMIN_PORT", "9095"))
 DB_PATH = os.getenv("DB_PATH", "/app/data/conversations.db")
@@ -1304,7 +1305,7 @@ class Handler(BaseHTTPRequestHandler):
         return is_authenticated(self.headers.get("Cookie", ""))
 
     def do_GET(self):
-        if bug_views.serve(self):
+        if bug_views.serve(self) or theater_views.serve(self):
             return
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
@@ -1390,7 +1391,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_html(html_page('<div class="error">页面不存在</div><a class="btn btn-player" href="/">返回列表</a>'), 404)
 
     def do_POST(self):
-        if bug_views.serve(self):
+        if bug_views.serve(self) or theater_views.serve(self, "POST"):
             return
         parsed = urlparse(self.path)
 

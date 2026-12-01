@@ -1,0 +1,151 @@
+"""Little-theater review board: which logged calls count, what they cost, labels surviving re-ingest, the HTTP boundary."""
+import http.client
+import json
+import os
+import threading
+from contextlib import closing
+from http.server import HTTPServer
+from urllib.parse import urlencode
+
+import pytest
+
+import developer_admin
+import theater_store
+
+LIVE_PROMPT = ("你是喵呜岛「小剧场」的编剧。\n# 故事骨架：W4 嘴硬的在意\n# 角色\n## A：豆包（猫，在这一场演「嘴硬猫」）\n"
+               "## B：摩卡（猫）\n")
+
+
+def write_call(root, user, name, body, response=None, status=200, headers=None, stamp="2026-12-01T10:01:18.000001"):
+    folder = root / user
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = [{"type": "request", "timestamp": stamp, "user_id": user, "headers": headers or {}, "body": body}]
+    if response is not None:
+        lines.append({"type": "response", "timestamp": stamp, "status_code": status, "duration_ms": 2750.5, "body": response})
+    (folder / name).write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
+
+
+def tool_answer(args, usage=(10000, 1000)):
+    return {"model": "gemini-3.5-flash-lite", "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+        {"function": {"name": "submit", "arguments": json.dumps(args, ensure_ascii=False)}}]}}],
+            "usage": {"prompt_tokens": usage[0], "completion_tokens": usage[1]}}
+
+
+def test_classify_reads_unity_versions_and_prompt_openings():
+    assert theater_store.classify({"prompt_cache_key": "pawfishing-catagent:lumina-live:1f1c6fd9cedbaa:zh-CN"}) == ("live", "1f1c6fd9cedb")
+    assert theater_store.classify({"prompt_cache_key": "pawfishing-catagent:lumina-recap:c3acbb8b2417ff"})[0] == "recap"
+    assert theater_store.classify({"prompt_cache_key": "meowu-island-theater:v1:guess"}) == ("guess", "v1")
+    director = {"messages": [{"role": "user", "content": "你是喵呜岛「小剧场」的演出导演。下面这场戏"}]}
+    assert theater_store.classify(director) == ("director", "")
+    assert theater_store.classify({"prompt_cache_key": "pawfishing:island-diary-v2:zh-CN", "messages": [
+        {"role": "system", "content": "你是岛屿记录员。"}]}) is None
+
+
+def test_cost_uses_unity_rates_and_unknown_models_have_none():
+    # (9000 uncached × 0.30 + 1000 cached × 0.03 + 500 × 2.50) / 1e6 USD × 7.25
+    assert theater_store.cost_cny("gemini-3.5-flash-lite", 10000, 1000, 500) == round((2700 + 30 + 1250) / 1e6 * 7.25, 6)
+    assert theater_store.cost_cny("gemini-3.8-flash", 10000, 0, 500) is None
+
+
+def test_ingest_keeps_theater_calls_and_labels_survive(tmp_path):
+    out = tmp_path / "output"
+    headers = {"x-client-version": "unity-wegame-3.1.27", "x-client-platform": "windows", "x-is-development-build": "false"}
+    live = {"prompt_cache_key": "pawfishing-catagent:lumina-live:1f1c6fd9cedb", "model": "gemini-3.5-flash-lite",
+            "messages": [{"role": "user", "content": LIVE_PROMPT}]}
+    write_call(out, "u-1", "20261201_100118_000-a.jsonl", live,
+               tool_answer({"banner": "嘴硬到底", "lines": [{"who": "A", "say": "我才不在乎呢。"}]}), headers=headers)
+    write_call(out, "u-1", "20261201_100200_000-b.jsonl", {"prompt_cache_key": "pawfishing:island-diary-v2",
+                                                            "messages": [{"role": "user", "content": "你是岛屿记录员"}]}, {})
+    write_call(out, "u-2", "20261201_100300_000-c.jsonl", live, {"error": "boom"}, status=500)
+    with closing(theater_store.connect(str(tmp_path / "t.db"))) as db:
+        assert theater_store.ingest(db, out) == 2
+        assert theater_store.ingest(db, out) == 0
+        items = theater_store.list_calls(db, {})["items"]
+        good = next(i for i in items if i["user_id"] == "u-1")
+        assert good["title"] == "嘴硬的在意 · 豆包 × 摩卡" and good["snippet"] == "嘴硬到底"
+        assert good["client"] == "unity-wegame-3.1.27" and good["dev"] == 0 and good["version"] == "1f1c6fd9cedb"
+        assert good["at"] == "2026-12-01T10:01:18+00:00"
+        bad = next(i for i in items if i["user_id"] == "u-2")
+        assert bad["error"].startswith("HTTP 500")
+        assert theater_store.list_calls(db, {"error": "1"})["total"] == 1
+        assert theater_store.list_calls(db, {"date": "2026-12-01"})["total"] == 2  # 18:01 Beijing
+
+        theater_store.save_label(db, good["id"], "jesse", "bad", ["人设跑偏"], "嘴不够硬")
+        theater_store.save_label(db, good["id"], "jesse", tags=["台词生硬"], note="第一句太平", line=0)
+        (out / "u-1" / "20261201_100118_000-a.jsonl").write_text(
+            (out / "u-1" / "20261201_100118_000-a.jsonl").read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        assert theater_store.ingest(db, out) == 1  # the file grew: re-read, labels kept
+        call = theater_store.get_call(db, good["id"])
+        assert call["label"]["verdict"] == "bad" and call["label"]["tags"] == ["人设跑偏"]
+        assert call["line_labels"][0]["note"] == "第一句太平"
+        assert call["roles"] == {"A": "豆包", "B": "摩卡"} and call["lines"][0]["text"] == "我才不在乎呢。"
+        assert theater_store.list_calls(db, {"verdict": "bad"})["total"] == 1
+        assert theater_store.list_calls(db, {"verdict": "todo"})["total"] == 1
+        row = theater_store.stats(db, 36500)["versions"][0]
+        assert row["n"] == 2 and row["bad"] == 1 and row["failed"] == 1 and list(map(list, row["tags"])) == [["人设跑偏", 1]]
+
+
+def test_unanswered_call_waits_then_counts(tmp_path):
+    out = tmp_path / "output"
+    write_call(out, "u-1", "x.jsonl", {"prompt_cache_key": "lumina-recap:c3acbb8b2417", "messages": []})
+    path = out / "u-1" / "x.jsonl"
+    with closing(theater_store.connect(str(tmp_path / "t.db"))) as db:
+        assert theater_store.ingest(db, out, now=os.stat(path).st_mtime + 5) == 0
+        assert theater_store.ingest(db, out, now=os.stat(path).st_mtime + 3600) == 1
+        assert theater_store.list_calls(db, {})["items"][0]["error"] == "没有收到响应"
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    config = tmp_path / "credentials.json"
+    config.write_text(json.dumps({"username": "tester", "password": "test-board-passphrase", "secret": "s" * 32}))
+    monkeypatch.setenv("BUG_ADMIN_CREDENTIALS", str(config))
+    monkeypatch.setenv("THEATER_DB", str(tmp_path / "t.db"))
+    out = tmp_path / "output"
+    write_call(out, "u-1", "a.jsonl", {"prompt_cache_key": "lumina-live:1f1c6fd9cedb", "messages": [
+        {"role": "user", "content": LIVE_PROMPT}]}, tool_answer({"lines": [{"who": "A", "say": "哼"}]}))
+    with closing(theater_store.connect()) as db:
+        theater_store.ingest(db, out)
+    server = HTTPServer(("127.0.0.1", 0), developer_admin.Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+
+    def request(path, body=None, cookie=None, content_type=None):
+        connection = http.client.HTTPConnection(*server.server_address)
+        headers = {"Cookie": cookie} if cookie else {}
+        if content_type:
+            headers["Content-Type"] = content_type
+        connection.request("POST" if body is not None else "GET", path, body, headers)
+        response = connection.getresponse()
+        result = response.status, dict(response.getheaders()), response.read().decode()
+        connection.close()
+        return result
+
+    yield request
+    server.shutdown()
+    worker.join()
+    server.server_close()
+
+
+def test_board_requires_login_and_saves_labels(board):
+    status, _, body = board("/theater/api/list")
+    assert status == 401
+    status, _, body = board("/theater")
+    assert "登录" in body
+    status, headers, _ = board("/theater/login", urlencode({"username": "tester", "password": "wrong"}),
+                               content_type="application/x-www-form-urlencoded")
+    assert status == 401
+    status, headers, _ = board("/theater/login", urlencode({"username": "tester", "password": "test-board-passphrase"}),
+                               content_type="application/x-www-form-urlencoded")
+    assert status == 303 and "Path=/theater" in headers["Set-Cookie"]
+    cookie = headers["Set-Cookie"].split(";")[0]
+    status, headers, body = board("/theater", cookie=cookie)
+    assert status == 200 and "/theater/static/app.js" in body and "script-src 'self'" in headers["Content-Security-Policy"]
+    items = json.loads(board("/theater/api/list", cookie=cookie)[2])["items"]
+    ident = items[0]["id"]
+    status, _, body = board(f"/theater/api/label/{ident}", json.dumps({"verdict": "good", "tags": ["重复"]}), cookie,
+                            "application/json")
+    assert status == 200 and json.loads(body)["label"]["by"] == "tester"
+    assert board(f"/theater/api/label/{ident}", "verdict=good", cookie, "application/x-www-form-urlencoded")[0] == 400
+    assert board("/theater/api/call/0000000000000000", cookie=cookie)[0] == 404
+    assert board("/theater/static/../theater_store.py", cookie=cookie)[0] == 404

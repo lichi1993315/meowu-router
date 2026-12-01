@@ -1,5 +1,5 @@
 api.meowuisland.com {
-	@bug_board path /bugs /bugs/*
+	@bug_board path /bugs /bugs/* /theater /theater/*
 	handle @bug_board {
 		reverse_proxy host.docker.internal:9095
 	}

@@ -128,6 +128,7 @@ services:
       - ./.secrets/bug_admin.json:/run/secrets/bug_admin.json:ro
     environment:
       - BUG_FEISHU_URL=https://meowjito.feishu.cn/base/FgW7bNZdOai6JrsSY2acJuFpnwh?table=tblqz7ZPb4oWHLKK
+      - THEATER_DB=/app/data/theater_monitor.sqlite3
       - ADMIN_PORT=9095
       - DB_PATH=/app/data/conversations.db
       - OUTPUT_DIR=/app/output
@@ -162,6 +163,21 @@ services:
       BUG_RELEASES_PATH: /app/data/bug_public_versions.json
       BUG_RECOVERY_DIR: /app/data/bug_recovery
     command: ["sh", "-c", "while true; do python -u bug_ingest.py; sleep 900; done"]
+    logging: *default-logging
+    restart: unless-stopped
+
+  # 小剧场 LLM 调用：每分钟把 output/ 里新的小剧场调用抄进 theater_monitor.sqlite3（不随 30 天归档删除）
+  theater-ingest:
+    build:
+      context: .
+      dockerfile: Dockerfile.metrics
+    volumes:
+      - ./data:/app/data
+      - ./output:/app/output:ro
+    environment:
+      THEATER_DB: /app/data/theater_monitor.sqlite3
+      OUTPUT_DIR: /app/output
+    command: ["python", "-u", "theater_ingest.py", "--watch", "60"]
     logging: *default-logging
     restart: unless-stopped
 
