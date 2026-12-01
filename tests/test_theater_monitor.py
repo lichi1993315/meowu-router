@@ -39,6 +39,14 @@ def test_classify_reads_unity_versions_and_prompt_openings():
     assert theater_store.classify(director) == ("director", "")
     assert theater_store.classify({"prompt_cache_key": "pawfishing:island-diary-v2:zh-CN", "messages": [
         {"role": "system", "content": "你是岛屿记录员。"}]}) is None
+    impression = {"prompt_cache_key": "pawfishing-catagent:pair-impression-v1:zh-CN:pair-impression-v1", "messages": [
+        {"role": "system", "content": "你为喵呜岛的两只猫分别整理对对方的长期印象。历史里“参与了一场小剧场”不算证据。"},
+        {"role": "user", "content": '{"a":"鱼丸","b":"小福","history":[]}'}]}
+    assert theater_store.classify(impression) == ("impression", "v1")
+    assert theater_store.title_of("impression", theater_store.prompt_text(impression)) == "鱼丸 × 小福"
+    # a named feature that only mentions the theater is not one of its calls
+    assert theater_store.classify({"prompt_cache_key": "pawfishing-catagent:episode-tools-v13", "messages": [
+        {"role": "system", "content": "你是喵呜岛「小剧场」的编剧"}]}) is None
 
 
 def test_cost_uses_unity_rates_and_unknown_models_have_none():
@@ -83,6 +91,19 @@ def test_ingest_keeps_theater_calls_and_labels_survive(tmp_path):
         assert theater_store.list_calls(db, {"verdict": "todo"})["total"] == 1
         row = theater_store.stats(db, 36500)["versions"][0]
         assert row["n"] == 2 and row["bad"] == 1 and row["failed"] == 1 and list(map(list, row["tags"])) == [["人设跑偏", 1]]
+
+
+def test_classifier_change_rereads_and_drops_non_theater(tmp_path, monkeypatch):
+    out = tmp_path / "output"
+    body = {"prompt_cache_key": "lumina-live:1f1c6fd9cedb", "messages": [{"role": "user", "content": LIVE_PROMPT}]}
+    write_call(out, "u-1", "a.jsonl", body, tool_answer({"lines": []}))
+    with closing(theater_store.connect(str(tmp_path / "t.db"))) as db:
+        assert theater_store.ingest(db, out) == 1
+        monkeypatch.setattr(theater_store, "classify", lambda b: None)
+        assert theater_store.ingest(db, out) == 0 and theater_store.list_calls(db, {})["total"] == 1  # same version: skipped
+        monkeypatch.setattr(theater_store, "CLASSIFIER", theater_store.CLASSIFIER + 1)
+        theater_store.ingest(db, out)
+        assert theater_store.list_calls(db, {})["total"] == 0
 
 
 def test_unanswered_call_waits_then_counts(tmp_path):

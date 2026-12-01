@@ -23,10 +23,12 @@ PRICES = {
 USD_TO_CNY = float(os.getenv("THEATER_USD_TO_CNY", "7.25"))
 # A request with no response after this long is kept as an unanswered call.
 PENDING_SECONDS = 600
+# Raise when `classify` / `build_call` change: the next ingest re-reads every log once.
+CLASSIFIER = 2
 
 KINDS = {
     "live": "双猫小剧场", "recap": "今日汇报", "guess": "猜猜是哪个词",
-    "writer": "编剧", "polish": "台词润色", "director": "演出导演",
+    "writer": "编剧", "polish": "台词润色", "director": "演出导演", "impression": "演后印象",
 }
 TAGS = ("人设跑偏", "台词生硬", "逻辑不通", "重复", "与梗概不符", "导演用错动作", "格式错误", "不当内容")
 
@@ -43,6 +45,7 @@ CREATE INDEX IF NOT EXISTS calls_at ON calls(at);
 CREATE INDEX IF NOT EXISTS calls_kind ON calls(kind, version);
 CREATE INDEX IF NOT EXISTS calls_user ON calls(user_id);
 CREATE TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY, size INTEGER NOT NULL, theater INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS labels (
     call_id TEXT PRIMARY KEY REFERENCES calls(id), verdict TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]',
     note TEXT NOT NULL DEFAULT '', by TEXT NOT NULL, at TEXT NOT NULL);
@@ -91,7 +94,12 @@ def classify(body):
     m = re.search(r"meowu-island-theater:(v\d+):(live|recap|guess)", key)
     if m:
         return m.group(2), m.group(1)
-    head = prompt_text(body)[:200]
+    m = re.search(r"pair-impression-(v\d+)", key)
+    if m:
+        return "impression", m.group(1)  # after a skit, what the two now think of each other
+    if key:
+        return None  # another feature that names its own prompt
+    head = prompt_text(body)[:60]
     if "小剧场" not in head:
         return None
     for word, kind in (("演出导演", "director"), ("台词润色", "polish"), ("今日汇报", "recap"), ("编剧", "writer")):
@@ -109,6 +117,9 @@ def roles_of(prompt):
 
 
 def title_of(kind, prompt):
+    pair = re.search(r'\{"a":"([^"]+)","b":"([^"]+)"', prompt)
+    if kind == "impression" and pair:
+        return f"{pair.group(1)} × {pair.group(2)}"
     names = list(dict.fromkeys(roles_of(prompt).values()))
     skeleton = re.search(r"^#\s*故事骨架[：:]\s*(?:\S+\s+)?(.+)$", prompt, re.M)
     if not names:
@@ -242,6 +253,10 @@ def ingest(db, output_dir=None, now=None):
     """Copy new theater calls from the router's logs; returns how many were added or updated."""
     root = Path(output_dir or os.getenv("OUTPUT_DIR", "/app/output"))
     now = now or time.time()
+    version = db.execute("SELECT value FROM meta WHERE key = 'classifier'").fetchone()
+    if version is None or version[0] != str(CLASSIFIER):
+        db.execute("DELETE FROM seen")
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('classifier', ?)", (str(CLASSIFIER),))
     seen = {r["path"]: r["size"] for r in db.execute("SELECT path, size FROM seen")}
     added = 0
     for user_dir in root.iterdir() if root.is_dir() else []:
@@ -269,6 +284,9 @@ def ingest(db, output_dir=None, now=None):
                 cols = ",".join(row)
                 db.execute(f"INSERT OR REPLACE INTO calls ({cols}) VALUES ({','.join('?' * len(row))})", list(row.values()))
                 added += 1
+            else:  # no longer counted as theater (the classifier changed): drop it unless someone labelled it
+                db.execute("DELETE FROM calls WHERE path = ? AND id NOT IN (SELECT call_id FROM labels)"
+                           " AND id NOT IN (SELECT call_id FROM line_labels)", (rel,))
             db.execute("INSERT OR REPLACE INTO seen (path, size, theater) VALUES (?,?,?)", (rel, st.st_size, int(theater)))
     db.commit()
     return added

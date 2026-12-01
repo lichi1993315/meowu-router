@@ -18,8 +18,8 @@
   const FX = { lines: '集中线', heat: '红边怒气', fume: '吃醋火焰', glow: '结局金光', blush: '脸红', gloom: '失落阴云', lightsFocus: '集中线 + 震' };
   const RTYPE = { strangers: '陌生人', acquaintances: '熟人', friends: '朋友', 'crush-acq': '暗恋', 'crush-friend': '暗恋', sweethearts: '恋人', spouses: '配偶', family: '家人', relatives: '亲戚', 'ex-friends': '前朋友', 'ex-sweethearts': '前恋人', 'ex-spouses': '前配偶' };
   const MEMK = { feeling: '情绪很强', self: '和自己有关', change: '看法变了', first: '第一次' };
-  const KIND_NAME = { live: '双猫小剧场', recap: '今日汇报', guess: '猜猜是哪个词', writer: '编剧', polish: '台词润色', director: '演出导演' };
-  const KIND_COL = { live: '#7ecbc6', recap: '#f0c95a', writer: '#b7a6ea', polish: '#f2a66c', director: '#8fb8ea', guess: '#f2a0b6' };
+  const KIND_NAME = { live: '双猫小剧场', recap: '今日汇报', guess: '猜猜是哪个词', writer: '编剧', polish: '台词润色', director: '演出导演', impression: '演后印象' };
+  const KIND_COL = { live: '#7ecbc6', recap: '#f0c95a', writer: '#b7a6ea', polish: '#f2a66c', director: '#8fb8ea', guess: '#f2a0b6', impression: '#a8d48a' };
   const ROLE_NAME = { system: '系统', user: '用户', assistant: '助手', tool: '工具' };
   const TRACK_NAME = { cam: '镜头', bg: '背景', fx: '特效', transition: '转场', action: '动作', expression: '表情' };
   const DEFAULT_TAGS = ['人设跑偏', '台词生硬', '逻辑不通', '重复', '与梗概不符', '导演用错动作', '格式错误', '不当内容'];
