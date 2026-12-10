@@ -13,7 +13,7 @@ import hmac
 from collections import defaultdict
 from datetime import datetime, timedelta
 from html import escape
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
@@ -1415,12 +1415,22 @@ class Handler(BaseHTTPRequestHandler):
         self._send_html(render_login_page('<div class="error">用户名或密码错误</div>'), 401)
 
 
+class AdminServer(ThreadingHTTPServer):
+    # Apply the idle timeout before parsing the request line, headers, or body.
+    request_timeout = 10.0
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(self.request_timeout)
+        return connection, address
+
+
 def main():
     print(f"用户管理后台启动 - 端口 {PORT}")
     print(f"数据库: {DB_PATH}")
     print(f"日志目录: {OUTPUT_DIR}")
-    server = HTTPServer(("0.0.0.0", PORT), Handler)
-    server.serve_forever()
+    with AdminServer(("0.0.0.0", PORT), Handler) as server:
+        server.serve_forever()
 
 
 if __name__ == "__main__":
