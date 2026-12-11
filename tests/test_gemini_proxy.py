@@ -68,3 +68,27 @@ def test_client_vertex_uses_api_key_transport_and_custom_url() -> None:
         "gemini",
         "https://client.example.test",
     )
+
+
+def test_server_text_goes_through_skywalk_when_configured(monkeypatch) -> None:
+    monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_API_KEY", "skywalk-key")
+    monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_BASE_URL", "https://relay.test/v1beta")
+
+    assert gemini_proxy._server_text_upstream("vertex_ai", "vertex-key", None) == (
+        "skywalk-key",
+        "https://relay.test/v1beta",
+    )
+    # A client-chosen api_base and non-Gemini providers keep their own route.
+    assert gemini_proxy._server_text_upstream("vertex_ai", "vertex-key", "https://c.test") == (
+        "vertex-key",
+        "https://c.test",
+    )
+    assert gemini_proxy._server_text_upstream("openai", None, None) == (None, None)
+
+
+def test_server_text_stays_on_vertex_without_skywalk_key(monkeypatch) -> None:
+    monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_API_KEY", "")
+    assert gemini_proxy._server_text_upstream("vertex_ai", "vertex-key", None) == (
+        "vertex-key",
+        None,
+    )

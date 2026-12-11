@@ -26,6 +26,18 @@ GEMINI_SDK_URL = (
     else "https://generativelanguage.googleapis.com/v1beta"
 )
 
+# Text chat on the server's Gemini key goes through the Skywalk relay when a
+# Skywalk key is set; image generation and embeddings stay on GEMINI_SDK_URL.
+SKYWALK_GEMINI_API_KEY = os.getenv("SKYWALK_GEMINI_API_KEY", "").strip()
+_skywalk_base_url = (
+    os.getenv("SKYWALK_GEMINI_BASE_URL", "").strip() or "https://ai.skywalk.cloud"
+).rstrip("/")
+SKYWALK_GEMINI_BASE_URL = (
+    _skywalk_base_url
+    if _skywalk_base_url.endswith("/v1beta")
+    else f"{_skywalk_base_url}/v1beta"
+)
+
 PORT = int(os.getenv("PORT", "8000"))
 DB_PATH = os.getenv("DB_PATH", "/app/data/conversations.db")
 

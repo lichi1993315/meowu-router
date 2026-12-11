@@ -15,6 +15,8 @@ from app.core.config import (
     GEMINI_API_KEY,
     GEMINI_IMAGE_MODEL,
     GEMINI_SDK_URL,
+    SKYWALK_GEMINI_API_KEY,
+    SKYWALK_GEMINI_BASE_URL,
 )
 from app.core.logging import log
 from app.services import sessions
@@ -303,6 +305,21 @@ def _resolve_litellm_transport(
         model = _strip_litellm_provider_prefix(litellm_model)
         return f"gemini/{model}", "gemini", api_base or GEMINI_SDK_URL
     return litellm_model, provider, api_base
+
+
+def _server_text_upstream(
+    provider: str,
+    api_key: str | None,
+    api_base: str | None,
+) -> tuple[str | None, str | None]:
+    """Route server-credential Gemini text chat through Skywalk when configured.
+
+    A client-supplied api_base keeps its own route. LiteLLM caches its httpx
+    client per provider, so the relay connection is kept alive across calls.
+    """
+    if provider in {"gemini", "vertex_ai"} and SKYWALK_GEMINI_API_KEY and not api_base:
+        return SKYWALK_GEMINI_API_KEY, SKYWALK_GEMINI_BASE_URL
+    return api_key, api_base
 
 
 def _resolve_gemini_image_model(model: str | None, provider: str | None) -> str:
@@ -915,6 +932,10 @@ async def handle_chat_completions(
             _require_server_credentials(provider, upstream_api_key)
 
         upstream_api_base = _extract_api_base(request_json)
+        if not use_client_model:
+            upstream_api_key, upstream_api_base = _server_text_upstream(
+                provider, upstream_api_key, upstream_api_base
+            )
         transport_model, transport_provider, upstream_api_base = (
             _resolve_litellm_transport(
                 litellm_model,
