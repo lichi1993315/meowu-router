@@ -499,6 +499,8 @@ def _filters(q):
         args.append(int(q["dev"]))
     if q.get("error") == "1":
         where.append("c.error != ''")
+    if q.get("said") == "1":  # only what the player said something in: drops openers nobody answered, cats acting alone
+        where.append("c.player_text != ''")
     flag = q.get("flag")
     if flag == "any":
         where.append("c.flags != '[]'")
@@ -587,7 +589,73 @@ def _chat_rows(db, user_ids, lo, hi, cols):
 
 _SESSION_COLS = ("c.id, c.at, c.user_id, c.session_id, c.speaker, c.kind, c.version, c.dev, c.error, c.cost_cny, c.flags,"
                  " c.player_text, COALESCE(NULLIF(c.player_name, ''), un.name, '') player_name,"
-                 " COALESCE(l.verdict, '') verdict")
+                 " COALESCE(l.verdict, '') verdict, CASE WHEN c.kind = 'resident' THEN c.output ELSE '' END output")
+
+# Where a player message came from. The client does not send it, so it is read off the words, as the Unity client
+# (Residents/Chat, ResidentTalkChat, CatTalk presets) writes them: a resident's 👍 sends one of THUMBS, 👎 shows a local
+# roast and then the two AFTER_DISLIKE bubbles, and the two AI bubbles are the previous reply's quickReplies; a cat's
+# 「你好」 button sends CAT_HELLO, the preset list CAT_PRESETS. Anything else was typed (so a typed 「你好」 reads as the button).
+THUMBS = frozenset(("绝了！", "妙啊！", "哈哈太对了！", "说得好！"))
+AFTER_DISLIKE = frozenset(("聊聊你最近在迷什么", "说说岛上的新鲜事"))
+CAT_HELLO = "你好"
+CAT_PRESETS = frozenset(("今天有没有捉小虫子呀？", "你好！", "你这小爪子怎么这么柔软呀～", "小猫咪!饿不饿呀!喂你吃鱼好不好?",
+                         "小猫咪在做什么呀?", "小猫咪眼睛亮晶晶的，真好看～", "要不要一起钓鱼?", "蹭蹭我是在撒娇吗？真乖～",
+                         "过来让我抱抱嘛~"))
+SOURCES = {"typed": "打字", "quick1": "选项 1", "quick2": "选项 2", "thumb": "点赞", "dislike": "点踩后选项",
+           "hello": "你好按钮", "preset": "预设"}
+SOURCE_GROUPS = {"resident": ("quick1", "quick2", "thumb", "dislike", "typed"), "cat": ("hello", "preset", "typed")}
+# A resident's opener is fetched when the player walks up and only shown if they pick 聊天; it counts as taken up when
+# the player's next words to that resident come within this long, before that resident opens again.
+OPEN_WINDOW = timedelta(minutes=10)
+# Words typed or tapped in the chat bar go to no cat in particular: up to two cats nearby answer, each with its own fast
+# reply. The same words to another cat within this long are that one message again (marked `echo`, counted once).
+ECHO_WINDOW = timedelta(minutes=2)
+
+
+def _is_open(r):
+    return r["kind"] == "resident" and str(r["version"]).endswith(":open")
+
+
+def chat_marks(rows):
+    """{call id: {"source": …, "echo"?: True} | {"opener": "taken" | "missed"}} for one player's chat calls (any order):
+    where each player message came from (see SOURCES), whether it is one already counted (see ECHO_WINDOW), and whether
+    each resident opener was answered (see OPEN_WINDOW)."""
+    rows = sorted(rows, key=lambda r: r["at"])
+    marks, quick, said = {}, {}, {}
+    residents = [r for r in rows if r["kind"] == "resident"]
+    for i, r in enumerate(residents):
+        if _is_open(r):
+            nxt = next((x for x in residents[i + 1:] if x["speaker"] == r["speaker"]), None)
+            taken = (nxt is not None and not _is_open(nxt)
+                     and datetime.fromisoformat(nxt["at"]) - datetime.fromisoformat(r["at"]) <= OPEN_WINDOW)
+            marks[r["id"]] = {"opener": "taken" if taken else "missed"}
+    for r in rows:
+        text = (r["player_text"] or "").strip()
+        if r["kind"] == "resident":
+            if text:
+                offered = quick.get(r["speaker"], [])
+                source = ("thumb" if text in THUMBS else "quick1" if offered[:1] == [text]
+                          else "quick2" if offered[1:2] == [text] else "dislike" if text in AFTER_DISLIKE else "typed")
+                marks[r["id"]] = {"source": source}
+            try:
+                out = json.loads(r["output"] or "{}")
+            except ValueError:
+                out = {}
+            if isinstance(out, dict) and out.get("quickReplies"):
+                quick[r["speaker"]] = [str(q).strip() for q in out["quickReplies"]]
+        elif r["kind"] in ("cat_reply", "station") and text:
+            source = "typed" if r["kind"] == "station" else "hello" if text == CAT_HELLO else (
+                "preset" if text in CAT_PRESETS else "typed")
+            at = datetime.fromisoformat(r["at"])
+            seen = said.get(text)
+            if seen and at - seen[0] <= ECHO_WINDOW and r["speaker"] not in seen[1]:
+                seen[1].add(r["speaker"])
+                marks[r["id"]] = {"source": source, "echo": True}
+            else:
+                said[text] = (at, {r["speaker"]})
+                marks[r["id"]] = {"source": source}
+    return marks
+
 
 def _iso(at):
     return at.astimezone(UTC).isoformat(timespec="seconds")
@@ -615,6 +683,7 @@ def list_sessions(db, q, limit=20000):
         per_user.setdefault(r["user_id"], []).append(r)
     for uid, calls in per_user.items():
         sessions = []
+        marks = chat_marks(calls)
         for s in _sessions_of(calls):
             mine = [r for r in s if r["id"] in matched]
             if not mine:
@@ -633,7 +702,8 @@ def list_sessions(db, q, limit=20000):
                 "errors": sum(1 for r in mine if r["error"]), "dev": any(r["dev"] for r in s),
                 "cost_cny": sum(r["cost_cny"] or 0 for r in mine), "speakers": speakers,
                 "first": said[0] if said else "", "last": said[-1] if len(said) > 1 else "",
-                "turns": len(said)})
+                "turns": sum(1 for r in s if marks.get(r["id"], {}).get("source") and not marks[r["id"]].get("echo")),
+                "missed": sum(1 for r in s if marks.get(r["id"], {}).get("opener") == "missed")})
         if not sessions:
             continue
         sessions.sort(key=lambda x: x["end"], reverse=True)
@@ -714,7 +784,19 @@ def get_call(db, ident):
         (call["user_id"], ident, call["player_text"], call["at"]))] if call["player_text"] else []
     # the conversation around it: the whole session (every cat and resident this player talked to), see `session_of`
     rows = session_of(db, call) if call["area"] == "chat" else []
-    thread = [_row(r) for r in rows]
+    marks = chat_marks(rows)
+    thread = []
+    for r in rows:
+        t = _row(r)
+        t.pop("output", None)
+        t.update(marks.get(r["id"], {}))
+        if t.get("source"):
+            t["source_name"] = SOURCES[t["source"]]
+        thread.append(t)
+    mine = marks.get(ident, {})
+    call.update(mine)
+    if mine.get("source"):
+        call["source_name"] = SOURCES[mine["source"]]
     call["session"] = {"start": thread[0]["at"], "end": thread[-1]["at"], "calls": len(thread),
                        "gap_minutes": int(SESSION_GAP.total_seconds() // 60)} if thread else None
     call["thread"] = thread
@@ -829,9 +911,24 @@ def chatter_stats(db, since, top=10):
     per_user = {}
     for r in rows:
         per_user.setdefault(r["user_id"], []).append(r)
-    players = []
+    players, sources, openers, segments = [], {g: dict.fromkeys(k, 0) for g, k in SOURCE_GROUPS.items()}, {}, []
     for uid, calls in per_user.items():
         sessions = _sessions_of(calls)
+        marks = chat_marks(calls)
+        for r in calls:
+            m = marks.get(r["id"], {})
+            if m.get("opener"):
+                openers[m["opener"]] = openers.get(m["opener"], 0) + 1
+            if m.get("source") and not m.get("echo"):
+                group = "resident" if r["kind"] == "resident" else "cat"
+                sources[group][m["source"]] += 1
+        for seg in sessions:
+            for group in SOURCE_GROUPS:
+                mine = [r for r in seg if marks.get(r["id"], {}).get("source") and not marks[r["id"]].get("echo")
+                        and ("resident" if r["kind"] == "resident" else "cat") == group]
+                if mine:
+                    minutes = (datetime.fromisoformat(mine[-1]["at"]) - datetime.fromisoformat(mine[0]["at"])).total_seconds() / 60
+                    segments.append({"group": group, "said": [marks[r["id"]]["source"] for r in mine], "minutes": minutes})
         name = next((r["player_name"] for r in sorted(calls, key=lambda r: r["at"], reverse=True) if r["player_name"]), "")
         players.append({"user_id": uid, "player_name": name, "calls": len(calls), "sessions": len(sessions),
                         "per_session": round(len(calls) / len(sessions), 2), "last": max(r["at"] for r in calls)})
@@ -847,4 +944,33 @@ def chatter_stats(db, since, top=10):
     summary["per_session"]["total"] = round(total_calls / total_sessions, 2) if total_sessions else None
     rank = lambda key: sorted(players, key=lambda p: (p[key], p["calls"], p["last"]), reverse=True)[:top]
     return {"players": len(players), "summary": summary, "gap_minutes": int(SESSION_GAP.total_seconds() // 60),
-            "top": {key: rank(key) for key in ("calls", "sessions", "per_session")}}
+            "top": {key: rank(key) for key in ("calls", "sessions", "per_session")},
+            "sources": [{"group": g, "items": [{"id": k, "name": SOURCES[k], "n": n} for k, n in items.items()]}
+                        for g, items in sources.items()],
+            "openers": {"taken": openers.get("taken", 0), "missed": openers.get("missed", 0)},
+            "lengths": [{"group": g, **session_lengths([x for x in segments if x["group"] == g])} for g in SOURCE_GROUPS]}
+
+
+SESSION_MODES = {"typed": "只打字", "buttons": "只点按钮", "mixed": "打字和按钮都有"}
+
+
+def _length_row(segs):
+    turns = [len(s["said"]) for s in segs]
+    return {"sessions": len(segs), "turns_mean": round(sum(turns) / len(turns), 2) if turns else None,
+            "turns_median": _median(turns), "long_share": round(sum(t >= 5 for t in turns) / len(turns), 3) if turns else None,
+            "minutes_median": round(_median([s["minutes"] for s in segs]), 1) if segs else None}
+
+
+def session_lengths(segments):
+    """How long one kind of chat (residents or cats) runs within a session, by how the player answered: by the whole
+    stretch (only typed, only buttons, both) and by the first message's source. Turns are the player's messages to that
+    kind in the session; minutes run from the first to the last. Correlations only: a longer stretch has more chances to
+    mix, and players who type differ from players who tap."""
+    by_mode, by_first = {}, {}
+    for seg in segments:
+        typed = sum(1 for x in seg["said"] if x == "typed")
+        mode = "typed" if typed == len(seg["said"]) else "buttons" if not typed else "mixed"
+        by_mode.setdefault(mode, []).append(seg)
+        by_first.setdefault(seg["said"][0], []).append(seg)
+    return {"by_mode": [{"id": k, "name": n, **_length_row(by_mode[k])} for k, n in SESSION_MODES.items() if k in by_mode],
+            "by_first": [{"id": k, "name": n, **_length_row(by_first[k])} for k, n in SOURCES.items() if k in by_first]}

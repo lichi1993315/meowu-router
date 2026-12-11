@@ -57,7 +57,7 @@
   // 每场戏自己的那几节 prompt 默认展开，固定规则收起
   const SPEC = /角色|本场|梗概|台词|这只猫|今天的事实|故事骨架|关系|素材|话题|原对白/;
   const NAME_COLS = ['#aebcf2', '#8fd3ea', '#f0c95a', '#f2a66c', '#c9b9ee', '#9fd6a6', '#f2a0b6', '#e8c89a', '#7ecbc6'];
-  const FILTER_KEYS = ['q', 'verdict', 'date', 'kind', 'version', 'client', 'user_id', 'dev', 'error', 'flag', 'keyword'];
+  const FILTER_KEYS = ['q', 'verdict', 'date', 'kind', 'version', 'client', 'user_id', 'dev', 'error', 'said', 'flag', 'keyword'];
   const REFRESH_MS = 60000;
 
   /* ───────── 小工具 ───────── */
@@ -361,6 +361,7 @@
       <div class="frow">
         <div class="seg-switch">${[['', '正式 + 开发'], ['0', '正式版'], ['1', '开发版']].map(([k, t]) => `<button data-fd="${k}" class="${f.dev === k ? 'on' : ''}">${t}</button>`).join('')}</div>
         <button class="toggle${f.error === '1' ? ' on' : ''}" data-ferr><span class="tk"></span>只看出错</button>
+        ${S.area === 'chat' ? `<button class="toggle${f.said === '1' ? ' on' : ''}" data-fsaid data-tip="去掉居民开口没人接、猫自己动作这类玩家一句话都没说的"><span class="tk"></span>只看玩家说过话的</button>` : ''}
       </div>
       ${(S.area === 'chat' || S.area === 'theater') ? hurtBarHTML() : ''}
       ${S.area === 'background' ? sampleNoteHTML('fsample') : ''}
@@ -377,6 +378,7 @@
     if (f.client) out.push({ key: 'client', text: prettyClient(f.client) });
     if (f.dev) out.push({ key: 'dev', text: f.dev === '1' ? '开发版' : '正式版' });
     if (f.error === '1') out.push({ key: 'error', text: '只看出错' });
+    if (f.said === '1' && S.area === 'chat') out.push({ key: 'said', text: '只看玩家说过话的' });
     if (f.flag) out.push({ key: 'flag', text: f.flag === 'any' ? '有硬伤' : FLAG_NAME[f.flag] || f.flag });
     return out;
   }
@@ -436,7 +438,7 @@
       <div class="t"><span class="tm">${spanText(s)}</span><span class="sp"></span>${s.errors ? '<span class="tagerr">出错</span>' : ''}${s.dev ? '<span class="tagdev">开发版</span>' : ''}${countPills(s)}</div>
       <div class="spk">${s.speakers.slice(0, 4).map((n) => `<span class="sp1"><span class="av">${esc(avatarChar(n))}</span>${esc(n)}</span>`).join('')}${s.speakers.length > 4 ? `<span class="dim">等 ${s.speakers.length} 位</span>` : ''}</div>
       <div class="said">${said}</div>
-      <div class="s"><span>${s.turns} 句玩家话 · ${s.n < s.calls ? `命中 ${s.n} / 共 ${s.calls}` : s.calls} 次调用</span>${s.hurt ? `<span class="hurtn">硬伤 ${s.hurt}</span>` : ''}<span class="sp"></span><b class="nowrap">${yen(s.cost_cny)}</b></div>
+      <div class="s"><span>${s.turns} 句玩家话 · ${s.n < s.calls ? `命中 ${s.n} / 共 ${s.calls}` : s.calls} 次调用${s.missed ? ` · 开场没接上 ${s.missed}` : ''}</span>${s.hurt ? `<span class="hurtn">硬伤 ${s.hurt}</span>` : ''}<span class="sp"></span><b class="nowrap">${yen(s.cost_cny)}</b></div>
     </article>`;
   }
   function playerHTML(p) {
@@ -1170,14 +1172,16 @@
   // 同一句玩家话的快速回复与接着的动作并成一轮
   function roundsOf(c) {
     const th = (Array.isArray(c.thread) ? c.thread : []).slice();
-    if (!th.some((x) => x.id === c.id)) th.push({ id: c.id, at: c.at, kind: c.kind, speaker: c.speaker, player_name: c.player_name, player_text: c.player_text, reply_text: c.reply_text, flags: c.flags });
+    if (!th.some((x) => x.id === c.id)) th.push({ id: c.id, at: c.at, kind: c.kind, speaker: c.speaker, player_name: c.player_name, player_text: c.player_text, reply_text: c.reply_text, flags: c.flags, source_name: c.source_name, opener: c.opener });
     th.sort(byAt);
     const rounds = [];
     for (const x of th) {
       const last = rounds[rounds.length - 1];
-      // 同一句话：同一位说话对象的快速回复 + 接着的动作
+      // 同一句话：同一只猫的快速回复 + 接着的动作；或聊天栏里没指定猫的一句，附近几只猫各回一次
+      const cat = (k) => k === 'cat_reply' || k === 'cat_act';
       const same = last && x.player_text && last.player_text === x.player_text && Math.abs(Date.parse(x.at) - Date.parse(last.at)) < 120e3
-        && !last.calls.some((y) => y.kind === x.kind) && last.speaker === (x.speaker || '');
+        && !last.calls.some((y) => y.kind === x.kind && (y.speaker || '') === (x.speaker || ''))
+        && (last.speaker === (x.speaker || '') || (cat(x.kind) && last.calls.every((y) => cat(y.kind))));
       if (same) last.calls.push(x);
       else rounds.push({ at: x.at, player_text: x.player_text, player_name: x.player_name, speaker: x.speaker || '', calls: [x] });
     }
@@ -1207,23 +1211,44 @@
     const se = c.session;
     const who = [...new Set(rounds.map((r) => r.speaker).filter(Boolean))];
     const span = se ? `${bjHM(se.start)}–${bjHM(se.end)}` : '';
-    const sub = rounds.length > 1 ? `这一段 ${span} · ${rounds.length} 轮${who.length > 1 ? ' · 和 ' + who.join('、') : ''}` : '这一段只有这一轮';
+    const missed = rounds.filter(isMissed).length;
+    const sub = rounds.length > 1 ? `这一段 ${span} · ${rounds.length - missed} 轮${missed ? ` · ${missed} 次开场没接上` : ''}${who.length > 1 ? ' · 和 ' + who.join('、') : ''}` : '这一段只有这一轮';
+    // 居民主动开口但玩家没接话的，连着几条收成一行（正在看的那条不收）
+    const parts = [];
+    for (const r of rounds) {
+      const last = parts[parts.length - 1];
+      if (isMissed(r) && !r.calls.some((x) => x.id === c.id)) {
+        if (last && last.fold) last.fold.push(r); else parts.push({ fold: [r] });
+      } else parts.push({ round: r });
+    }
     let prev = '';
-    const body = rounds.map((r) => {
+    const body = parts.map((pt) => {
+      if (pt.fold) return foldHTML(c, m, pt.fold);
+      const r = pt.round;
       const sw = who.length > 1 && r.speaker && r.speaker !== prev ? `<div class="spkchg"><span class="av">${esc(avatarChar(r.speaker))}</span>转向 <b>${esc(r.speaker)}</b></div>` : '';
       if (r.speaker) prev = r.speaker;
       return sw + roundHTML(c, m, r);
     }).join('');
     return secTitle('对话串', sub, rounds.length > 1 ? '点别的一轮就跳到那条调用' : '') + `<div class="convo">${body}</div>`;
   }
+  const isMissed = (r) => !r.player_text && r.calls.length === 1 && r.calls[0].opener === 'missed';
+  function foldHTML(c, m, rs) {
+    const names = [...new Set(rs.map((r) => r.speaker).filter(Boolean))];
+    const tm = rs.length > 1 ? `${bjHM(rs[0].at)}–${bjHM(rs[rs.length - 1].at)}` : bjHM(rs[0].at);
+    return `<details class="opfold"><summary>${ICON.chev}走近 ${esc(names.join('、') || '居民')} ${rs.length} 次，没聊起来<small>${tm}</small></summary>${rs.map((r) => roundHTML(c, m, r)).join('')}</details>`;
+  }
   const replyParas = (t) => String(t || '').split(/\n+/).filter(Boolean).map((x) => `<p>${esc(x)}</p>`).join('') || '<p class="dim">（没有回复）</p>';
   function roundHTML(c, m, r) {
     const cur = r.calls.some((x) => x.id === c.id);
     const pname = r.player_name || '玩家';
     const go = cur ? '' : ` data-goto="${esc(r.calls[0].id)}"`;
+    const src0 = (r.calls.find((x) => x.source_name) || {}).source_name;
+    const cats = new Set(r.calls.map((x) => x.speaker).filter(Boolean)).size;
+    const src = cats > 1 ? `${src0 || ''}${src0 ? ' · ' : ''}${cats} 只猫回了` : src0;
+    const op = r.calls[0].opener === 'taken' ? ' · 接上了' : r.calls[0].opener === 'missed' ? ' · 没接上' : '';
     const player = r.player_text
-      ? `<div class="brow me"${go}><div class="bub me"><div class="bn">${esc(pname)}</div><p>${esc(r.player_text)}</p></div><span class="av me">${esc(avatarChar(pname))}</span></div>`
-      : `<div class="sysnote"${go}>${r.calls[0].kind === 'resident' ? (r.player_name ? `向 ${esc(r.player_name)} 主动开口` : '居民主动开口') : '没有玩家原话'}</div>`;
+      ? `<div class="brow me"${go}><div class="bub me"><div class="bn">${src ? `<span class="src" data-tip="这句话是怎么发出的">${esc(src)}</span>` : ''}${esc(pname)}</div><p>${esc(r.player_text)}</p></div><span class="av me">${esc(avatarChar(pname))}</span></div>`
+      : `<div class="sysnote"${go}>${r.calls[0].kind === 'resident' ? (r.player_name ? `向 ${esc(r.player_name)} 主动开口` : '居民主动开口') + op : '没有玩家原话'}</div>`;
     const calls = r.calls.slice().sort(byAt).map((x) => (x.id === c.id ? focusHTML(c, m) : `<div class="brow them" data-goto="${esc(x.id)}"><span class="av">${esc(speakerChar(x.speaker ? x : c))}</span>
         <div class="bub them${(x.flags || []).length ? ' hurt' : ''}"><div class="bn"><span class="kd" style="--kc:${kindCol(x.kind)}"><i></i>${esc(kindName(x.kind))}</span>${flagChips(x.flags)}</div>${replyParas(x.reply_text)}</div></div>`)).join('');
     return `<div class="round${cur ? ' cur' : ''}"><div class="rtime">${bjTime(r.at)}${cur ? '<b>正在看</b>' : ''}</div>${player}${calls}${cur ? quickHTML(c) : ''}</div>`;
@@ -1739,7 +1764,7 @@
     let panels;
     if (area === 'chat') {
       const said = (st.player_texts || []).map((x) => [x.player_text, x.n, ` data-statq="${esc(x.player_text)}"`]);
-      panels = chatterHTML(st.chatters, span) + `<div class="two"><div class="panel"><h4>玩家最常说的话<small>点一句去搜它 · 不含「接着的动作」重复计数</small></h4>${statBars(said, '这段时间还没有玩家说过话。', 'pt')}</div>
+      panels = chatterHTML(st.chatters, span) + replyHTML(st.chatters) + `<div class="two"><div class="panel"><h4>玩家最常说的话<small>点一句去搜它 · 不含「接着的动作」重复计数</small></h4>${statBars(said, '这段时间还没有玩家说过话。', 'pt')}</div>
         <div class="panel"><h4>硬伤分布<small>${(st.flags || []).reduce((a, x) => a + x[1], 0)} 次</small></h4>${statBars(st.flags, '这段时间规则没抓到硬伤。')}
           <h4 class="h2">问题标签<small>${tagTotal} 次</small></h4>${statBars(st.tags, '还没有打过问题标签。')}</div></div>`;
     } else {
@@ -1784,6 +1809,29 @@
     }).join('');
     return `<div class="panel chp"><h4>玩家聊了多少<small>${num(ch.players)} 位玩家 · 只算正式版 · 点一位玩家看对话</small></h4>
       <div class="chms">${cards}</div><div class="chrs">${ranks}</div></div>`;
+  }
+
+  // 玩家怎么回话：每句话的来源占比、居民开场接没接上、各回话方式下一段聊多长
+  const GROUP_NAME = { resident: '居民', cat: '猫' };
+  function replyHTML(ch) {
+    if (!ch || !ch.players) return '';
+    const src = (ch.sources || []).map((g) => {
+      const tot = g.items.reduce((a, x) => a + x.n, 0);
+      const bars = g.items.filter((x) => x.n).map((x) => [`${x.name} · ${pct(x.n, tot)}%`, x.n]);
+      return `<div class="rsg"><h5>回${GROUP_NAME[g.group]}<small>${num(tot)} 句</small></h5>${statBars(bars, '没有玩家话。', '', '句')}</div>`;
+    }).join('');
+    const o = ch.openers || {};
+    const ot = (o.taken || 0) + (o.missed || 0);
+    const op = ot ? `<p class="opn">居民主动开口 <b>${num(ot)}</b> 次：接上了 <b>${num(o.taken)}</b>（${pct(o.taken, ot)}%），没接上 <b>${num(o.missed)}</b>。<span class="dim">接上 = 10 分钟内玩家对这位居民说了话；没接上里“没选聊天、没看到”和“看到了没回”现在分不开。</span></p>` : '';
+    const share = (v) => (v == null ? '—' : Math.round(v * 100) + '%');
+    const row = (x) => `<tr><td>${esc(x.name)}</td><td class="r">${num(x.sessions)}</td><td class="r">${fmt1(x.turns_mean)}</td><td class="r">${fmt1(x.turns_median)}</td><td class="r">${share(x.long_share)}</td><td class="r">${fmt1(x.minutes_median)}</td></tr>`;
+    const head = (t) => `<thead><tr><th>${t}</th><th class="r">段数</th><th class="r">平均句数</th><th class="r">句数中位数</th><th class="r">5 句以上</th><th class="r">时长中位数 · 分</th></tr></thead>`;
+    const len = (ch.lengths || []).map((g) => `<div class="rlg"><h5>和${GROUP_NAME[g.group]}聊</h5>
+      <table class="vt">${head('整段怎么回')}<tbody>${(g.by_mode || []).map(row).join('')}</tbody></table>
+      <table class="vt">${head('第一句怎么回')}<tbody>${(g.by_first || []).map(row).join('')}</tbody></table></div>`).join('');
+    return `<div class="panel chp"><h4>玩家怎么回话<small>只算正式版 · 来源按话的原文判断，玩家手打「你好」会算成按钮</small></h4><div class="rsgs">${src}</div>${op}</div>
+      <div class="panel chp"><h4>回话方式和对话长度<small>句数 = 一段里玩家对居民或对猫说的话 · 时长 = 这些话从第一句到最后一句</small></h4><div class="rlgs">${len}</div>
+        <p class="rnote">只是相关：聊得久的段更容易两种方式都用上，爱打字和爱点按钮的玩家本身也不一样。</p></div>`;
   }
 
   /* ═════════════ 成本总览 ═════════════ */
@@ -1949,13 +1997,13 @@
 
   /* ═════════════ 事件 ═════════════ */
   let qTimer = null;
-  const SEL = '[data-ftoggle],[data-pl],[data-plall],[data-ses],[data-psort],[data-statuser],[data-tab],[data-refresh],[data-fv],[data-fd],[data-ferr],[data-dshift],[data-dall],[data-fclear],[data-clearuser],.card[data-id],[data-goto],[data-copy],[data-copylink],[data-onlyuser],[data-sec],[data-secall],[data-om],[data-params],.ln,[data-v],[data-tag],[data-ltag],[data-lsave],[data-lclose],[data-ldel],[data-jump],[data-days],[data-statver],button[data-area],[data-fflag],[data-fkw],[data-clearkw],[data-statkw],[data-statq],[data-cdays],[data-cdev],[data-crange],[data-cdshift],[data-cuser],[data-ckind]';
+  const SEL = '[data-ftoggle],[data-pl],[data-plall],[data-ses],[data-psort],[data-statuser],[data-tab],[data-refresh],[data-fv],[data-fd],[data-ferr],[data-fsaid],[data-dshift],[data-dall],[data-fclear],[data-clearuser],.card[data-id],[data-goto],[data-copy],[data-copylink],[data-onlyuser],[data-sec],[data-secall],[data-om],[data-params],.ln,[data-v],[data-tag],[data-ltag],[data-lsave],[data-lclose],[data-ldel],[data-jump],[data-days],[data-statver],button[data-area],[data-fflag],[data-fkw],[data-clearkw],[data-statkw],[data-statq],[data-cdays],[data-cdev],[data-crange],[data-cdshift],[data-cuser],[data-ckind]';
   function setArea(area) {
     if (S.tab === 'cost' && AREA_IDS.includes(area)) { S.tab = 'calls'; if (area === S.area) { writeUrl(); renderView(); loadList(false); return; } }
     if (area === S.area || !AREA_IDS.includes(area)) return;
     if (noteTimer) saveLabel();
     S.area = area; S.tags = tagsFor(area);
-    for (const k of ['kind', 'version', 'client', 'flag', 'keyword', 'verdict', 'error']) S.f[k] = '';
+    for (const k of ['kind', 'version', 'client', 'flag', 'keyword', 'verdict', 'error', 'said']) S.f[k] = '';
     S.sel = null; S.call = null; S.model = null; S.callError = null; S.selLine = null; S.ldraft = null;
     S.items = []; S.total = 0; S.cost = 0; S.counts = {}; S.listLoaded = false; S.stats = null;
     S.facets = null;
@@ -2033,6 +2081,7 @@
     if (d.fv != null) return setFilter('verdict', d.fv);
     if (d.fd != null) return setFilter('dev', d.fd);
     if (d.ferr != null) return setFilter('error', S.f.error === '1' ? '' : '1');
+    if (d.fsaid != null) return setFilter('said', S.f.said === '1' ? '' : '1');
     if (d.dshift) { const nd = shiftDate(S.f.date || bjDate(), +d.dshift); if (nd > bjDate()) { refuse(T); return; } return setFilter('date', nd); }
     if (d.dall != null) return setFilter('date', S.f.date ? '' : bjDate());
     if (d.fclear != null) { for (const k of FILTER_KEYS) if (k !== 'date') S.f[k] = ''; writeUrl(); renderFilters(); loadList(); return; }

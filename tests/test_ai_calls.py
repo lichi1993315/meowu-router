@@ -232,3 +232,51 @@ def test_chatter_stats_count_players_sessions_and_rank(tmp_path):
         assert ch["summary"]["sessions"]["total"] == 3 and ch["summary"]["per_session"]["total"] == round(5 / 3, 2)
         assert [p["user_id"] for p in ch["top"]["calls"]] == ["u-1", "u-2"]
         assert ch["top"]["per_session"][0]["per_session"] == 2.0
+
+
+def _row(ident, minute, kind, text="", speaker="塞班", version="", output=None):
+    return {"id": ident, "at": f"2026-12-01T10:{minute:02d}:00+00:00", "kind": kind, "speaker": speaker,
+            "version": version or ("v2:reply" if text else "v2:open") if kind == "resident" else version,
+            "player_text": text, "output": json.dumps(output or {}, ensure_ascii=False)}
+
+
+def test_chat_marks_read_where_each_message_came_from_and_which_openers_were_taken():
+    quick = {"quickReplies": ["这就去钓鱼", "你先当鱼饵"]}
+    rows = [
+        _row("o1", 0, "resident", output=quick),                  # walked up, then walked up again: missed
+        _row("o2", 1, "resident", output=quick),                  # answered within ten minutes: taken
+        _row("r1", 2, "resident", "这就去钓鱼", output=quick),     # bubble 1
+        _row("r2", 3, "resident", "你先当鱼饵", output=quick),     # bubble 2
+        _row("r3", 4, "resident", "绝了！", output=quick),         # thumbs up
+        _row("r4", 5, "resident", "说说岛上的新鲜事"),             # after thumbs down
+        _row("r5", 6, "resident", "今天好热"),                     # typed
+        _row("o3", 7, "resident", speaker="小李"),                 # nobody answered: missed
+        _row("c1", 8, "cat_reply", "你好", speaker="小懒"),
+        _row("c2", 9, "cat_reply", "要不要一起钓鱼?", speaker="小懒"),
+        _row("c3", 10, "cat_reply", "你喜欢吃什么", speaker="小懒"),
+        _row("c4", 10, "cat_act", "你喜欢吃什么", speaker="小懒"),  # the follow-up of c3 is not a second message
+    ]
+    marks = theater_store.chat_marks(rows)
+    assert {k: v.get("opener") for k, v in marks.items() if "opener" in v} == {"o1": "missed", "o2": "taken", "o3": "missed"}
+    assert {k: v["source"] for k, v in marks.items() if "source" in v} == {
+        "r1": "quick1", "r2": "quick2", "r3": "thumb", "r4": "dislike", "r5": "typed",
+        "c1": "hello", "c2": "preset", "c3": "typed"}
+
+
+def test_session_lengths_by_how_the_player_answered():
+    segs = [{"said": ["typed", "typed"], "minutes": 2}, {"said": ["hello"], "minutes": 0},
+            {"said": ["hello", "typed", "typed", "preset", "typed"], "minutes": 6}]
+    out = theater_store.session_lengths(segs)
+    assert [(r["id"], r["sessions"], r["turns_median"]) for r in out["by_mode"]] == [
+        ("typed", 1, 2), ("buttons", 1, 1), ("mixed", 1, 5)]
+    hello = next(r for r in out["by_first"] if r["id"] == "hello")
+    assert hello["sessions"] == 2 and hello["turns_mean"] == 3 and hello["long_share"] == 0.5 and hello["minutes_median"] == 3
+
+
+def test_one_chat_bar_message_answered_by_two_cats_counts_once():
+    rows = [_row("a", 0, "cat_reply", "要不要一起钓鱼?", speaker="栗子"),
+            _row("b", 0, "cat_reply", "要不要一起钓鱼?", speaker="桂花"),
+            _row("c", 5, "cat_reply", "要不要一起钓鱼?", speaker="栗子")]  # said again later: a new message
+    marks = theater_store.chat_marks(rows)
+    assert [marks[k].get("echo", False) for k in "abc"] == [False, True, False]
+    assert {m["source"] for m in marks.values()} == {"preset"}
