@@ -407,6 +407,11 @@ pre.json{margin:0;font-family:var(--mono);font-size:12.5px;line-height:1.65;whit
 .verdict button.on svg{transform:scale(1.15)}
 .verdict button kbd{background:var(--s4)}
 .verdict button.on kbd{background:rgba(0,0,0,.15);color:inherit}
+/* RSI 黄金回归集星标按钮样式 */
+.starbtn{margin-top:8px;width:100%;height:34px;border-radius:11px;background:var(--s2);display:flex;align-items:center;justify-content:center;gap:8px;font-size:12.5px;font-weight:600;color:var(--t2);transition:background .2s,color .2s,transform .2s var(--ui-in)}
+.starbtn:hover{background:var(--s3);color:var(--gold)}
+.starbtn.on{background:rgba(240,201,90,.18);color:var(--gold);box-shadow:inset 0 0 0 1px rgba(240,201,90,.45)}
+.starbtn kbd{background:var(--s4)}
 .tags{display:flex;flex-wrap:wrap;gap:6px}
 .tagbtn{height:30px;padding:0 12px;border-radius:999px;background:var(--s2);color:var(--t2);font-size:13px;transition:background .15s,color .15s,transform .25s var(--ui-in)}
 .tagbtn:hover{background:var(--s3);color:var(--t1)}

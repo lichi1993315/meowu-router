@@ -30,7 +30,7 @@ USD_TO_CNY = float(os.getenv("THEATER_USD_TO_CNY", "7.25"))
 # A request with no response after this long is kept as an unanswered call.
 PENDING_SECONDS = 600
 # Raise when `classify` / `build_call` change: the next ingest re-reads every log once.
-CLASSIFIER = 3
+CLASSIFIER = 5
 
 THEATER_KINDS = {
     "live": "双猫小剧场", "recap": "今日汇报", "guess": "猜猜是哪个词",
@@ -68,7 +68,23 @@ CREATE TABLE IF NOT EXISTS line_labels (
     note TEXT NOT NULL DEFAULT '', by TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (call_id, line));
 CREATE TABLE IF NOT EXISTS label_history (
     call_id TEXT NOT NULL, at TEXT NOT NULL, by TEXT NOT NULL, detail TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS user_names (
+    user_id TEXT PRIMARY KEY, name TEXT NOT NULL, updated_at TEXT NOT NULL);
 """
+
+
+def remember_user_name(db, user_id, name, at):
+    """记录 user_id 对应的最新真实玩家昵称，供小剧场/后台/列表/筛选统一兜底展示。"""
+    uid = str(user_id or "").strip()
+    nm = ai_kinds._clean_player_name(name)
+    if not uid or uid == "anonymous_user" or not nm:
+        return
+    db.execute(
+        "INSERT INTO user_names (user_id, name, updated_at) VALUES (?, ?, ?)"
+        " ON CONFLICT(user_id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at"
+        " WHERE excluded.updated_at >= user_names.updated_at",
+        (uid, nm, at or ""),
+    )
 
 
 def connect(path=None):
@@ -80,6 +96,10 @@ def connect(path=None):
     for name, decl in NEW_COLUMNS.items():
         if name not in have:
             db.execute(f"ALTER TABLE calls ADD COLUMN {name} {decl}")
+    # 为 labels 表平滑补充 starred 列（标记选入 RSI 黄金回归集的样本）
+    label_cols = {r[1] for r in db.execute("PRAGMA table_info(labels)")}
+    if "starred" not in label_cols:
+        db.execute("ALTER TABLE labels ADD COLUMN starred INTEGER NOT NULL DEFAULT 0")
     db.execute("CREATE INDEX IF NOT EXISTS calls_area ON calls(area, at)")
     db.commit()
     return db
@@ -133,9 +153,11 @@ def classify(body):
     if not isinstance(body, dict):
         return None
     key = str(body.get("prompt_cache_key") or "")
-    m = re.search(r"lumina-(live|recap|guess)[:-]([0-9a-f]{7,40})", key)
+    # 兼容新语义版本格式 lumina-live:v1-5d02a1c8 与旧纯 Git SHA 格式 lumina-live:1f1c6fd9cedb
+    m = re.search(r"lumina-(live|recap|guess)[:-](v\d+-[0-9a-f]{7,16}|[0-9a-f]{7,40})", key)
     if m:
-        return m.group(1), m.group(2)[:12]
+        ver = m.group(2)
+        return m.group(1), (ver[:20] if ver.startswith("v") else ver[:12])
     m = re.search(r"meowu-island-theater:(v\d+):(live|recap|guess)", key)
     if m:
         return m.group(2), m.group(1)
@@ -241,6 +263,91 @@ def call_id(path):
     return hashlib.sha1(path.encode()).hexdigest()[:16]
 
 
+
+# 小剧场台词硬伤检测正则：句末合法收尾标点、未替换占位符泄漏、睡眠动作集合
+_END_PUNCT_RE = re.compile(r'[。！？!?～~…—…」』”"\']$')
+_PF_LEAK_RE = re.compile(r"</?[a-z_]+[^<>]*>|tool_call|```|@@PF_[A-Z0-9_]+@@", re.I)
+_SLEEP_ACTS = {"doze", "sleep"}
+
+
+def _absent_slot_words(prompt):
+    """提取提示词『# 必须用上的素材』中属于角色/不在场槽位的名字列表（用于检测 TH-RSI-001 撞名）。"""
+    out = []
+    section = re.search(r"#\s*必须用上的素材[^\n]*\n([\s\S]*?)(?:\n#\s|\Z)", prompt or "")
+    if not section:
+        return out
+    for line in section.group(1).splitlines():
+        m = re.match(r"\s*-\s*([^「\n]*)[：:]\s*「([^」\n]{1,40})」", line)
+        if m and ("角色" in m.group(1) or "不在场" in m.group(1)):
+            out.append(m.group(2).strip())
+    return out
+
+
+def theater_flags_of(kind, prompt, output, lines, required_words):
+    """计算小剧场调用的自动硬伤标记列表（对应客户端 Validate 隐性拒稿与显眼演出错误）。"""
+    found = set()
+    roles = roles_of(prompt or "")
+    on_stage = {v for v in roles.values() if v}
+
+    # 1. 不在场角色槽抽到了台上本猫（TH-RSI-001）
+    for w in _absent_slot_words(prompt):
+        if w in on_stage:
+            found.add("actor_collision")
+
+    if not isinstance(output, dict):
+        return [f for f in ai_kinds.THEATER_FLAG_KEYS if f in found]
+
+    # 2. 空台词或双猫小剧场少于 2 个角色开口
+    if kind in ("live", "writer"):
+        raw_lines = output.get("lines") if isinstance(output.get("lines"), list) else []
+        speakers = {l.get("who") for l in raw_lines if isinstance(l, dict) and l.get("who")}
+        if len(raw_lines) < 2 or len(speakers) < 2 or any(not str((l or {}).get("say") or "").strip() for l in raw_lines):
+            found.add("empty")
+    elif kind not in ("director", "impression"):
+        if not lines:
+            found.add("empty")
+
+    # 3. 必用岛屿词/话题词漏写（Unity TheaterLivePrompt.Validate 会静默拒稿退回固定剧本库）
+    if kind in ("live", "writer") and required_words and lines:
+        dialogue = "\n".join(l["text"] for l in lines)
+        if any(w and w not in dialogue for w in required_words):
+            found.add("missing_word")
+
+    # 4. 逐句检查括号舞台说明、格式泄漏、Emoji、超长、缺句末标点、说话时打瞌睡
+    segments = output.get("segments") if isinstance(output.get("segments"), list) else []
+    raw_lines = output.get("lines") if isinstance(output.get("lines"), list) else []
+    for idx, l in enumerate(lines, start=1):
+        t = l["text"].strip()
+        if not t:
+            found.add("empty")
+            continue
+        if ai_kinds._BRACKET.search(t):
+            found.add("bracket")
+        if _PF_LEAK_RE.search(t):
+            found.add("leak")
+        if ai_kinds._EMOJI.search(t):
+            found.add("emoji")
+        # 剥离 recap 合法的 {coins} 等占位符再按中英文规则算可见长度
+        stripped_t = re.sub(r"\{[A-Za-z_]\w*\}", "", t)
+        if ai_kinds.visible_length(stripped_t) > (30 if kind == "recap" else 80):
+            found.add("long")
+        if not _END_PUNCT_RE.search(t):
+            found.add("missing_punct")
+        # 检查本句或对应分镜段里发言人是否被排成睡眠动作
+        if idx <= len(raw_lines) and isinstance(raw_lines[idx - 1], dict):
+            if raw_lines[idx - 1].get("do") in _SLEEP_ACTS:
+                found.add("sleep_talk")
+        who = l.get("who") or ""
+        if who and segments:
+            for seg in segments:
+                if isinstance(seg, dict) and (seg.get("from") or 0) <= idx <= (seg.get("to") or 0):
+                    act = ((seg.get("actors") or {}).get(who) or {}).get("do")
+                    if act in _SLEEP_ACTS:
+                        found.add("sleep_talk")
+
+    return [f for f in ai_kinds.THEATER_FLAG_KEYS if f in found]
+
+
 def build_call(path, request, response):
     """The row for one logged call (response may be None: unanswered)."""
     body = request.get("body") if isinstance(request.get("body"), dict) else {}
@@ -277,6 +384,10 @@ def build_call(path, request, response):
     extra = {"speaker": "", "player_name": "", "player_text": "", "reply_text": "", "keyword": "", "words": [], "flags": []}
     if area == "theater":
         extra["keyword"], extra["words"] = ai_kinds.theater_words(prompt)
+        req_words = list(dict.fromkeys(([extra["keyword"]] if extra["keyword"] and kind == "live" else []) + extra["words"]))
+        if response is not None and status in (None, 200) and not parse_error:
+            extra["flags"] = theater_flags_of(kind, prompt, output, lines, req_words)
+        extra["player_name"] = ai_kinds.player_name_of(kind, body)
         title = title_of(kind, prompt)
     else:
         pieces, _ = ai_kinds.reply_of(kind, resp_body if isinstance(resp_body, dict) else None, body)
@@ -355,6 +466,7 @@ def ingest(db, output_dir=None, now=None):
                 row = build_call(rel, request, response)
                 cols = ",".join(row)
                 db.execute(f"INSERT OR REPLACE INTO calls ({cols}) VALUES ({','.join('?' * len(row))})", list(row.values()))
+                remember_user_name(db, row["user_id"], row["player_name"], row["at"])
                 added += 1
             else:  # no longer counted as theater (the classifier changed): drop it unless someone labelled it
                 db.execute("DELETE FROM calls WHERE path = ? AND id NOT IN (SELECT call_id FROM labels)"
@@ -396,14 +508,16 @@ def _filters(q):
     verdict = q.get("verdict")
     if verdict == "todo":
         where.append("COALESCE(l.verdict, '') = ''")
+    elif verdict == "starred":
+        where.append("COALESCE(l.starred, 0) = 1")
     elif verdict in ("good", "bad"):
         where.append("l.verdict = ?")
         args.append(verdict)
     if q.get("q"):
         like = "%" + q["q"].replace("%", "") + "%"
         cols = ("user_id", "title", "client", "snippet", "player_name", "player_text", "reply_text", "keyword", "words")
-        where.append("(" + " OR ".join(f"c.{c} LIKE ?" for c in cols) + ")")
-        args += [like] * len(cols)
+        where.append("(" + " OR ".join(f"c.{c} LIKE ?" for c in cols) + " OR COALESCE(un.name, '') LIKE ?)")
+        args += [like] * (len(cols) + 1)
     return (" WHERE " + " AND ".join(where)) if where else "", args
 
 
@@ -417,12 +531,21 @@ def _row(r):
 
 def list_calls(db, q, limit=200):
     where, args = _filters(q)
-    cols = ", ".join("c." + c.strip() for c in LIST_COLUMNS.split(","))
-    rows = db.execute(f"SELECT {cols}, COALESCE(l.verdict,'') verdict FROM calls c LEFT JOIN labels l ON l.call_id = c.id"
+    # 用 user_names 兜底每条调用的玩家真实昵称（即使单次调用未含玩家名也能显示）
+    cols = ", ".join(
+        "COALESCE(NULLIF(c.player_name, ''), un.name, '') player_name" if c.strip() == "player_name" else "c." + c.strip()
+        for c in LIST_COLUMNS.split(",")
+    )
+    join = " FROM calls c LEFT JOIN labels l ON l.call_id = c.id LEFT JOIN user_names un ON un.user_id = c.user_id"
+    rows = db.execute(f"SELECT {cols}, COALESCE(l.verdict,'') verdict, COALESCE(l.starred,0) starred{join}"
                       f"{where} ORDER BY c.at DESC LIMIT ?", args + [limit]).fetchall()
-    total = db.execute(f"SELECT COUNT(*), COALESCE(SUM(c.cost_cny),0) FROM calls c LEFT JOIN labels l ON l.call_id = c.id{where}",
+    total = db.execute(f"SELECT COUNT(*), COALESCE(SUM(c.cost_cny),0){join}{where}",
                        args).fetchone()
-    return {"items": [_row(r) for r in rows], "total": total[0], "cost_cny": total[1]}
+    out = {"items": [_row(r) for r in rows], "total": total[0], "cost_cny": total[1]}
+    if q.get("user_id"):
+        ur = db.execute("SELECT name FROM user_names WHERE user_id = ?", (q["user_id"],)).fetchone()
+        out["user_name"] = ur["name"] if ur else ""
+    return out
 
 
 def facets(db, area=None):
@@ -434,7 +557,7 @@ def facets(db, area=None):
             "kinds": [{"id": k, "name": KINDS.get(k, k)} for k in pick("kind")], "versions": pick("version"),
             "clients": pick("client"), "tags": list(TAGS_BY_AREA.get(area or "theater", TAGS)),
             "tags_by_area": {a: list(t) for a, t in TAGS_BY_AREA.items()},
-            "flags": [{"id": f, "name": n} for f, n in ai_kinds.FLAG_NAMES.items()],
+            "flags": [{"id": f, "name": ai_kinds.FLAG_NAMES[f]} for f in (ai_kinds.THEATER_FLAG_KEYS if (area or "theater") == "theater" else ai_kinds.CHAT_FLAG_KEYS)],
             "background_percent": ai_kinds.BACKGROUND_PERCENT}
 
 
@@ -443,6 +566,10 @@ def get_call(db, ident):
     if row is None:
         return None
     call = _row(row)
+    if not call.get("player_name"):
+        ur = db.execute("SELECT name FROM user_names WHERE user_id = ?", (call["user_id"],)).fetchone()
+        if ur:
+            call["player_name"] = ur["name"]
     call["request"], call["response"] = _unpack(call["request"]), _unpack(call["response"])
     try:
         call["output"] = json.loads(call["output"]) if call["output"] else None
@@ -452,8 +579,8 @@ def get_call(db, ident):
     call["kind_name"] = KINDS.get(call["kind"], call["kind"])
     call["area_name"] = AREAS.get(call["area"], call["area"])
     call["flag_names"] = [ai_kinds.FLAG_NAMES.get(f, f) for f in call["flags"]]
-    label = db.execute("SELECT verdict, tags, note, by, at FROM labels WHERE call_id = ?", (ident,)).fetchone()
-    call["label"] = {**dict(label), "tags": json.loads(label["tags"])} if label else None
+    label = db.execute("SELECT verdict, tags, note, by, at, COALESCE(starred, 0) starred FROM labels WHERE call_id = ?", (ident,)).fetchone()
+    call["label"] = {**dict(label), "tags": json.loads(label["tags"]), "starred": bool(label["starred"])} if label else None
     call["line_labels"] = [{**dict(r), "tags": json.loads(r["tags"])} for r in db.execute(
         "SELECT line, tags, note, by, at FROM line_labels WHERE call_id = ? ORDER BY line", (ident,))]
     if call["area"] == "theater":
@@ -475,9 +602,11 @@ def get_call(db, ident):
         (call["user_id"], ident, call["player_text"], call["at"]))] if call["player_text"] else []
     # the conversation around it: this player's chats with the same speaker within half an hour either side
     call["thread"] = [_row(r) for r in db.execute(
-        "SELECT c.id, c.at, c.kind, c.player_name, c.player_text, c.reply_text, c.flags, c.error,"
-        " COALESCE(l.verdict, '') verdict FROM calls c LEFT JOIN labels l ON l.call_id = c.id WHERE c.user_id = ?"
-        " AND c.area = 'chat' AND c.speaker = ? AND ABS(julianday(c.at) - julianday(?)) < 30.0/1440 ORDER BY c.at LIMIT 60",
+        "SELECT c.id, c.at, c.kind, COALESCE(NULLIF(c.player_name, ''), un.name, '') player_name,"
+        " c.player_text, c.reply_text, c.flags, c.error, COALESCE(l.verdict, '') verdict"
+        " FROM calls c LEFT JOIN labels l ON l.call_id = c.id LEFT JOIN user_names un ON un.user_id = c.user_id"
+        " WHERE c.user_id = ? AND c.area = 'chat' AND c.speaker = ?"
+        " AND ABS(julianday(c.at) - julianday(?)) < 30.0/1440 ORDER BY c.at LIMIT 60",
         (call["user_id"], call["speaker"], call["at"]))] if call["area"] == "chat" else []
     return call
 
@@ -488,8 +617,8 @@ def _clean_tags(tags):
     return [t for t in dict.fromkeys(str(t).strip()[:20] for t in tags) if t][:12]
 
 
-def save_label(db, ident, by, verdict=None, tags=None, note=None, line=None):
-    """Set the call's verdict / tags / note, or one line's tags / note (line given). Returns the stored label."""
+def save_label(db, ident, by, verdict=None, tags=None, note=None, line=None, starred=None):
+    """保存整场评价（含 starred 黄金集星标）或单句批注，并返回最新详情。"""
     if db.execute("SELECT 1 FROM calls WHERE id = ?", (ident,)).fetchone() is None:
         raise KeyError(ident)
     at = datetime.now(UTC).isoformat(timespec="seconds")
@@ -505,10 +634,12 @@ def save_label(db, ident, by, verdict=None, tags=None, note=None, line=None):
     else:
         if verdict not in ("", "good", "bad"):
             raise ValueError("verdict 只能是 good / bad / 空")
-        db.execute("INSERT OR REPLACE INTO labels VALUES (?,?,?,?,?,?)",
-                   (ident, verdict, json.dumps(tags, ensure_ascii=False), note, by, at))
+        prev = db.execute("SELECT COALESCE(starred, 0) FROM labels WHERE call_id = ?", (ident,)).fetchone()
+        star_val = int(bool(starred)) if starred is not None else (prev[0] if prev else 0)
+        db.execute("INSERT OR REPLACE INTO labels (call_id, verdict, tags, note, by, at, starred) VALUES (?,?,?,?,?,?,?)",
+                   (ident, verdict, json.dumps(tags, ensure_ascii=False), note, by, at, star_val))
     db.execute("INSERT INTO label_history VALUES (?,?,?,?)", (ident, at, by, json.dumps(
-        {"line": line, "verdict": verdict, "tags": tags, "note": note}, ensure_ascii=False)))
+        {"line": line, "verdict": verdict, "tags": tags, "note": note, "starred": starred}, ensure_ascii=False)))
     db.commit()
     return get_call(db, ident)
 

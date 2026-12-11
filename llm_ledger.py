@@ -72,7 +72,23 @@ CREATE INDEX IF NOT EXISTS ledger_user ON ledger(user_id, day);
 CREATE TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY, size INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS user_names (
+    user_id TEXT PRIMARY KEY, name TEXT NOT NULL, updated_at TEXT NOT NULL);
 """
+
+
+def remember_user_name(db, user_id, name, at):
+    """记录 user_id 对应的最新真实玩家昵称，供成本排行榜与异常告警展示。"""
+    uid = str(user_id or "").strip()
+    nm = ai_kinds._clean_player_name(name)
+    if not uid or uid == "anonymous_user" or not nm:
+        return
+    db.execute(
+        "INSERT INTO user_names (user_id, name, updated_at) VALUES (?, ?, ?)"
+        " ON CONFLICT(user_id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at"
+        " WHERE excluded.updated_at >= user_names.updated_at",
+        (uid, nm, at or ""),
+    )
 COLUMNS = ("id", "at", "day", "source", "provider", "model", "assumed_model", "kind", "tool", "version", "user_id",
            "platform", "client", "dev", "status", "error", "input_tokens", "cached_tokens", "output_tokens", "credits",
            "cost_cny", "duration_ms", "ref")
@@ -240,7 +256,12 @@ def ingest_logs(db, output_dir=None, now=None):
                 continue
             if records.get("response") is None and now - st.st_mtime < theater_store.PENDING_SECONDS:
                 continue  # still waiting for the answer
-            written += _put(db, row_from_log(rel, request, records.get("response")))
+            row = row_from_log(rel, request, records.get("response"))
+            written += _put(db, row)
+            # 顺手从原始请求体提取玩家真实昵称，写入成本库映射表
+            body = request.get("body") or {}
+            if isinstance(body, dict):
+                remember_user_name(db, row["user_id"], ai_kinds.player_name_of(row["kind"], body), row["at"])
             db.execute("INSERT OR REPLACE INTO seen VALUES (?, ?)", (rel, st.st_size))
     db.commit()
     return written
@@ -440,11 +461,13 @@ def players(db, day, dev="0", limit=20):
     cond = _dev_cond(dev)
     out = []
     for r in db.execute(
-            f"SELECT user_id, COUNT(*) n, SUM(COALESCE(cost_cny,0)) cost, MIN(at) first, MAX(at) last,"
-            f" SUM(CASE WHEN source = 'router' THEN COALESCE(cost_cny,0) ELSE 0 END) api_cost,"
-            f" MIN(CASE WHEN source = 'router' THEN at END) api_first, MAX(CASE WHEN source = 'router' THEN at END) api_last,"
-            f" GROUP_CONCAT(DISTINCT client) clients FROM ledger WHERE day = ? {cond}"
-            f" GROUP BY user_id ORDER BY cost DESC LIMIT ?", (day, limit)):
+            f"SELECT l.user_id, COALESCE(un.name, '') player_name, COUNT(*) n, SUM(COALESCE(l.cost_cny,0)) cost,"
+            f" MIN(l.at) first, MAX(l.at) last,"
+            f" SUM(CASE WHEN l.source = 'router' THEN COALESCE(l.cost_cny,0) ELSE 0 END) api_cost,"
+            f" MIN(CASE WHEN l.source = 'router' THEN l.at END) api_first, MAX(CASE WHEN l.source = 'router' THEN l.at END) api_last,"
+            f" GROUP_CONCAT(DISTINCT l.client) clients FROM ledger l"
+            f" LEFT JOIN user_names un ON un.user_id = l.user_id WHERE l.day = ? {cond.replace('dev =', 'l.dev =')}"
+            f" GROUP BY l.user_id ORDER BY cost DESC LIMIT ?", (day, limit)):
         d = dict(r)
         # per hour of API calls only: a busy loop shows up here; a catgen order is one priced purchase, not a rate
         span = (datetime.fromisoformat(r["api_last"]) - datetime.fromisoformat(r["api_first"])).total_seconds() \
@@ -465,7 +488,8 @@ def timeline(db, user_id, day, limit=1000):
         (user_id, day, limit))]
     for r in rows:
         r.update(_kind_meta(r["kind"]))
-    return {"user_id": user_id, "day": day, "calls": rows}
+    ur = db.execute("SELECT name FROM user_names WHERE user_id = ?", (user_id,)).fetchone()
+    return {"user_id": user_id, "player_name": ur["name"] if ur else "", "day": day, "calls": rows}
 
 
 # ---------- anomalies ----------
@@ -482,11 +506,13 @@ def anomalies(db, day, dev="0", now=None):
     cond = _dev_cond(dev)
     out = []
     for r in db.execute(
-            f"SELECT user_id, kind, substr(at, 1, 13) hour, COUNT(*) n, SUM(COALESCE(cost_cny,0)) cost FROM ledger"
-            f" WHERE day = ? {cond} GROUP BY user_id, kind, hour HAVING n > ? ORDER BY n DESC", (day, LOOP_PER_HOUR)):
+            f"SELECT l.user_id, COALESCE(un.name, '') player_name, l.kind, substr(l.at, 1, 13) hour, COUNT(*) n,"
+            f" SUM(COALESCE(l.cost_cny,0)) cost FROM ledger l LEFT JOIN user_names un ON un.user_id = l.user_id"
+            f" WHERE l.day = ? {cond.replace('dev =', 'l.dev =')} GROUP BY l.user_id, l.kind, hour HAVING n > ? ORDER BY n DESC",
+            (day, LOOP_PER_HOUR)):
         km = _kind_meta(r["kind"])
         out.append({"rule": "loop", "level": "bad", "key": f"loop|{r['user_id']}|{r['kind']}|{r['hour']}",
-                    "kind": r["kind"], "user_id": r["user_id"],
+                    "kind": r["kind"], "user_id": r["user_id"], "player_name": r["player_name"],
                     "text": f"同一玩家 1 小时内调用「{km['name']}」{r['n']} 次（¥{r['cost']:.2f}），可能在循环空转"})
     past = (datetime.fromisoformat(day) - timedelta(days=7)).date().isoformat()
     prev = (datetime.fromisoformat(day) - timedelta(days=1)).date().isoformat()
@@ -561,7 +587,7 @@ def alert_new(db, now=None, send=_feishu_send):
              and not db.execute("SELECT 1 FROM alerts WHERE key = ?", (a["key"],)).fetchone()]
     if not fresh:
         return 0
-    lines = [f"⚠️ AI 成本异常（{day}）"] + [f"· {a['text']}" + (f"（玩家 {a['user_id'][:8]}…）" if a.get("user_id") else "")
+    lines = [f"⚠️ AI 成本异常（{day}）"] + [f"· {a['text']}" + (f"（玩家 {a.get('player_name') + ' · ' if a.get('player_name') else ''}{a['user_id'][:8]}…）" if a.get("user_id") else "")
                                          for a in fresh[:10]]
     if len(fresh) > 10:
         lines.append(f"· 还有 {len(fresh) - 10} 条，见面板")

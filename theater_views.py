@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import bug_views
 import llm_ledger
+import theater_prompts
 import theater_store
 
 ROOT = "/theater"
@@ -54,7 +55,8 @@ def _send(handler, status, body, content_type, headers=None):
         handler.send_header(key, value)
     handler.send_header("Content-Type", content_type)
     handler.send_header("Content-Length", str(len(body)))
-    handler.send_header("Cache-Control", "no-store")
+    if "Cache-Control" not in (headers or {}):
+        handler.send_header("Cache-Control", "no-store")
     handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("Referrer-Policy", "no-referrer")
     handler.send_header("Content-Security-Policy", POLICY)
@@ -107,6 +109,17 @@ def dispatch(handler, parsed, method):
     path = parsed.path.rstrip("/") or ROOT
     if path.startswith(ROOT + "/static/"):
         return _static(handler, path[len(ROOT) + 8:])
+    # 公开只读热更接口：供 Unity 客户端后台静默拉取提示词清单与压缩包（无需管理员登录 Cookie）
+    if path == ROOT + "/prompts/manifest" and method == "GET":
+        q = {k: v[-1] for k, v in parse_qs(parsed.query, max_num_fields=10).items()}
+        uid = q.get("uid") or handler.headers.get("X-User-ID") or ""
+        return _json(handler, 200, theater_prompts.resolve_manifest(q.get("contract", "1"), uid))
+    if path.startswith(ROOT + "/prompts/") and method == "GET":
+        blob = theater_prompts.read_bundle_bytes(path[len(ROOT) + 9:])
+        if blob is None:
+            return _json(handler, 404, {"error": "bundle not found"})
+        return _send(handler, 200, blob, "application/octet-stream",
+                     {"Cache-Control": "public, max-age=31536000, immutable"})
     if path == ROOT + "/login" and method == "POST":
         form = {k: v[-1] for k, v in parse_qs(_read_body(handler, 4096).decode(), max_num_fields=5).items()}
         ok = hmac.compare_digest(form.get("username", ""), user) and hmac.compare_digest(form.get("password", ""), password)
@@ -144,7 +157,7 @@ def dispatch(handler, parsed, method):
             if not isinstance(body, dict):
                 raise ValueError("需要 JSON 对象")
             call = theater_store.save_label(db, m.group(1), user, body.get("verdict", ""), body.get("tags"),
-                                            body.get("note"), body.get("line"))
+                                            body.get("note"), body.get("line"), body.get("starred"))
             return _json(handler, 200, call)
     return _json(handler, 404, {"error": "not found"})
 

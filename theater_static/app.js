@@ -37,7 +37,7 @@
     background: ['编造事实', '漏了重要事', '人设跑偏', '流水账', '格式错误'],
   };
   // 玩家对话的硬伤：与后端 ai_kinds.flags_of 同一套规则，前端再落到具体片段上
-  const FLAG_NAME = { leak: '格式泄漏', bracket: '括号动作', long: '超长', emoji: 'emoji', traditional: '繁体字', empty: '空回复', master: '叫了主人' };
+  const FLAG_NAME = { leak: '格式泄漏', bracket: '括号动作', long: '超长', emoji: 'emoji', traditional: '繁体字', empty: '空回复', master: '叫了主人', missing_word: '缺必用词', actor_collision: '不在场撞名', sleep_talk: '说话打瞌睡', missing_punct: '缺句末标点' };
   const LENGTH_CAP = { cat_reply: 30, resident: 44, station: 30 };
   const SPOKEN_KEYS = ['line', 'talk', 'text', 'content', 'say', 'self_talk', '_raw', 'quickReplies', 'replies'];
   const MOOD_ZH = { happy: '开心', sad: '难过', angry: '生气', curious: '好奇', hello: '打招呼', shy: '害羞', calm: '平静', excited: '兴奋', tired: '困倦', proud: '得意', scared: '害怕', annoyed: '不耐烦', neutral: '平常', lonely: '寂寞', surprised: '吃惊', playful: '调皮', sleepy: '困了', grumpy: '闹脾气', love: '喜欢', worried: '担心' };
@@ -83,6 +83,9 @@
   const num = (n) => (n == null ? '—' : Number(n).toLocaleString('zh-CN'));
   const pct = (a, b) => (b ? Math.round((a / b) * 1000) / 10 : null);
   const shortId = (id) => (id && id.length > 14 ? id.slice(0, 8) + '…' + id.slice(-4) : id || '—');
+  // 统一展示玩家真实昵称与精简 ID（优先显示昵称，同时保留 ID 以区分同名玩家）
+  const userTagHTML = (name, id, prefix = '玩家 ') => (name ? `<b class="unm">${esc(name)}</b> <span class="mono dim">${esc(shortId(id))}</span>` : `${prefix}<span class="mono">${esc(shortId(id))}</span>`);
+  const userNameOf = (uid) => (S.userName && S.f.user_id === uid ? S.userName : (S.call && S.call.user_id === uid && S.call.player_name) || ((S.items || []).find((x) => x.user_id === uid && x.player_name) || {}).player_name || '');
   const verLabel = (v) => v || '未标版本';
   const kindName = (k) => KIND_NAME[k] || k;
   const kindCol = (k) => KIND_COL[k] || '#bcae92';
@@ -156,7 +159,7 @@
     facets: null, tags: DEFAULT_TAGS, areaCounts: {},
     items: [], total: 0, cost: 0, counts: {}, listLoaded: false, listTok: 0,
     sel: null, call: null, model: null, callTok: 0, callLoading: false, callError: null,
-    lab: { verdict: '', tags: [], note: '' },
+    lab: { verdict: '', tags: [], note: '', starred: false },
     selLine: null, ldraft: null,
     openSecs: {}, outMode: 'rd', openParams: false,
     stats: null, days: 7, statsTok: 0,
@@ -324,7 +327,7 @@
     const dateTag = !f.date ? '' : f.date === today ? '今天' : f.date === shiftDate(today, -1) ? '昨天' : f.date === shiftDate(today, -2) ? '前天' : '';
     el.innerHTML = `
       <label class="search">${ICON.search}<input id="q" type="search" autocomplete="off" placeholder="${S.area === 'chat' ? '搜玩家原话 / 回复 / 名字 / 玩家 id' : S.area === 'background' ? '搜标题 / 内容 / 玩家 id' : '搜玩家 id / 标题 / 台词 / 话题 / 素材'}" value="${esc(f.q)}"><kbd>/</kbd></label>
-      <div class="seg-switch" id="vseg">${[['', '全部', 'all'], ['todo', '待打标', 'todo'], ['good', '好', 'good'], ['bad', '差', 'bad']].map(([k, t, c]) => `<button data-fv="${k}" class="${f.verdict === k ? 'on' : ''}">${t}<span class="n" data-cnt="${c}">${S.counts[c] ?? ''}</span></button>`).join('')}</div>
+      <div class="seg-switch" id="vseg">${[['', '全部', 'all'], ['todo', '待打标', 'todo'], ['good', '好', 'good'], ['bad', '差', 'bad'], ['starred', '★黄金', 'starred']].map(([k, t, c]) => `<button data-fv="${k}" class="${f.verdict === k ? 'on' : ''}">${t}<span class="n" data-cnt="${c}">${S.counts[c] ?? ''}</span></button>`).join('')}</div>
       <div class="datebar${f.date ? '' : ' all'}">
         <span class="lbl">日期</span>
         <button class="dnav" data-dshift="-1" title="前一天"${f.date ? '' : ' aria-disabled="true"'}>‹</button>
@@ -341,10 +344,10 @@
         <div class="seg-switch">${[['', '正式 + 开发'], ['0', '正式版'], ['1', '开发版']].map(([k, t]) => `<button data-fd="${k}" class="${f.dev === k ? 'on' : ''}">${t}</button>`).join('')}</div>
         <button class="toggle${f.error === '1' ? ' on' : ''}" data-ferr><span class="tk"></span>只看出错</button>
       </div>
-      ${S.area === 'chat' ? hurtBarHTML() : ''}
+      ${(S.area === 'chat' || S.area === 'theater') ? hurtBarHTML() : ''}
       ${S.area === 'background' ? sampleNoteHTML('fsample') : ''}
       ${f.keyword ? `<div class="fuser kw pop">只看话题<b>「${esc(f.keyword)}」</b><span class="sp"></span><button data-clearkw title="取消这个筛选">✕</button></div>` : ''}
-      ${f.user_id ? `<div class="fuser pop">只看玩家 <span class="mono">${esc(shortId(f.user_id))}</span><button data-clearuser title="取消这个筛选">✕</button></div>` : ''}`;
+      ${f.user_id ? `<div class="fuser pop">只看玩家 ${userTagHTML(userNameOf(f.user_id), f.user_id, '')}<button data-clearuser title="取消这个筛选">✕</button></div>` : ''}`;
   }
   // 玩家对话：硬伤筛选（不限 / 任意硬伤 / 各项）
   function hurtBarHTML() {
@@ -404,7 +407,7 @@
       <div class="t"><b>${titleHTML(it.title)}</b>${it.error ? `<span class="tagerr" title="${esc(it.error)}">出错</span>` : ''}${it.dev ? '<span class="tagdev">开发版</span>' : ''}${pillHTML(v)}</div>
       ${topicHTML(it)}
       ${it.snippet ? `<div class="q ell">「${esc(it.snippet)}」</div>` : ''}
-      <div class="m ell"><span class="kd"><i></i>${esc(kindName(it.kind))}</span><span class="sepd">·</span><span class="mono">${esc(verLabel(it.version))}</span><span class="sepd">·</span>玩家 <span class="mono">${esc(shortId(it.user_id))}</span></div>
+      <div class="m ell"><span class="kd"><i></i>${esc(kindName(it.kind))}</span><span class="sepd">·</span><span class="mono">${esc(verLabel(it.version))}</span><span class="sepd">·</span>${userTagHTML(it.player_name, it.user_id)}</div>
       <div class="s"><span class="nowrap">提交（北京时间）${bjShort(it.at)}</span><span class="sp"></span><b class="nowrap">${secs(it.duration_ms)}</b><b class="nowrap">${yen(it.cost_cny)}</b></div>
     </article>`;
   }
@@ -414,7 +417,7 @@
     const flags = it.flags || [];
     const said = it.player_text
       ? `<span class="pn">${esc(it.player_name || '玩家')}</span><span class="colon">：</span>${esc(it.player_text)}`
-      : `<span class="open">${it.kind === 'resident' ? '居民主动开口' : '没有玩家原话'}</span>`;
+      : `<span class="open">${it.kind === 'resident' ? (it.player_name ? `向 <span class="pn">${esc(it.player_name)}</span> 主动开口` : '居民主动开口') : '没有玩家原话'}</span>`;
     const reply = String(it.reply_text || '').replace(/\n+/g, '　');
     return `<article class="card chat${flags.length ? ' hurt' : ''}${it.id === S.sel ? ' on' : ''}${fresh ? ' pop' : ''}" data-id="${it.id}" style="--kc:${kindCol(it.kind)}">
       <div class="t"><span class="who"><span class="av">${esc(speakerChar(it))}</span><b class="ell">${esc(it.speaker || it.title || '—')}</b></span><span class="kd"><i></i>${esc(kindName(it.kind))}</span><span class="sp"></span>${it.error ? `<span class="tagerr" title="${esc(it.error)}">出错</span>` : ''}${it.dev ? '<span class="tagdev">开发版</span>' : ''}${pillHTML(v)}</div>
@@ -432,7 +435,7 @@
     return `<article class="card bg${it.id === S.sel ? ' on' : ''}${fresh ? ' pop' : ''}" data-id="${it.id}" style="--kc:${kindCol(it.kind)}">
       <div class="t"><span class="kd big"><i></i>${esc(kindName(it.kind))}</span>${step ? `<span class="step">${esc(step)}</span>` : ''}<b class="ell bgt">${esc(it.kind === 'diary' ? '' : it.title || '')}${who ? ' · ' + esc(who) : ''}</b>${it.error ? `<span class="tagerr" title="${esc(it.error)}">出错</span>` : ''}${it.dev ? '<span class="tagdev">开发版</span>' : ''}${pillHTML(v)}</div>
       <div class="q2">${sum ? esc(sum) : `<i class="dim">${it.error ? esc(it.error) : '列表只存了输出的开头，没截到正文，点开看全文'}</i>`}</div>
-      <div class="m ell"><span class="mono">${esc(verLabel(it.version))}</span><span class="sepd">·</span>玩家 <span class="mono">${esc(shortId(it.user_id))}</span></div>
+      <div class="m ell"><span class="mono">${esc(verLabel(it.version))}</span><span class="sepd">·</span>${userTagHTML(it.player_name, it.user_id)}</div>
       <div class="s"><span class="nowrap">提交（北京时间）${bjShort(it.at)}</span><span class="sp"></span><b class="nowrap">${secs(it.duration_ms)}</b><b class="nowrap">${yen(it.cost_cny)}</b></div>
     </article>`;
   }
@@ -966,7 +969,7 @@
         <div><label>耗时</label><span>${secs(c.duration_ms)}</span></div>
         <div><label>成本</label><span class="${c.cost_cny == null ? 'dim' : ''}">${yen(c.cost_cny)}</span></div>
         <div><label>token　输入 / 缓存 / 输出</label><span class="mono">${num(c.input_tokens)} <i>/</i> ${num(c.cached_tokens)} <i>/</i> ${num(c.output_tokens)}</span></div>
-        <div><label>玩家</label><span class="idline"><button class="idbtn mono" data-copy="${esc(c.user_id)}" title="${esc(c.user_id)}（点击复制）">${esc(shortId(c.user_id))}${ICON.copy}</button>${S.f.user_id === c.user_id ? '' : `<button class="linkbtn" data-onlyuser="${esc(c.user_id)}">只看这位</button>`}</span></div>
+        <div><label>玩家</label><span class="idline">${c.player_name ? `<b class="unm">${esc(c.player_name)}</b>` : ''}<button class="idbtn mono" data-copy="${esc(c.user_id)}" title="${esc(c.user_id)}（点击复制）">${esc(shortId(c.user_id))}${ICON.copy}</button>${S.f.user_id === c.user_id ? '' : `<button class="linkbtn" data-onlyuser="${esc(c.user_id)}">只看这位</button>`}</span></div>
         <div><label>客户端</label><span title="${esc(c.client)}">${esc(prettyClient(c.client))}${c.platform ? `<i class="dim"> · ${esc(c.platform)}</i>` : ''}</span></div>
         <div><label>模型</label><span class="mono">${esc(c.model || '—')}${effort ? `<i class="dim"> · ${esc(effort)}</i>` : ''}</span></div>
         <div><label>prompt 版本</label><span><span class="vc" title="${esc(c.prompt_key || '没有 prompt_cache_key')}"><span class="mono">${esc(verLabel(c.version))}</span></span></span></div>
@@ -993,8 +996,12 @@
     master: /主人/g,
   };
   const FLAG_DESC = {
-    leak: '回复里漏出了标签、tool_call 或 JSON 片段', bracket: '用括号写了动作，比如（摇尾巴）', long: '超过这类回复的字数上限',
-    emoji: '回复里出现了 emoji', traditional: '混进了繁体字', empty: '玩家什么都没看到', master: '居民或驿站的猫把玩家叫成了「主人」',
+    leak: '漏出了标签、代码块或未替换的 @@PF_ 占位符', bracket: '台词里用括号写了舞台动作，如（小声）', long: '超过单句字数上限（客户端可能拒稿）',
+    emoji: '出现了 emoji', traditional: '混进了繁体字', empty: '存在空台词或双猫不足两人说话', master: '居民或驿站的猫把玩家叫成了「主人」',
+    missing_word: '台词漏掉了必用话题词或素材词（Unity 客户端 Validate 会拒稿退回剧本库）',
+    actor_collision: '「不在场角色」槽位抽到了台上演出的本猫（自己甩锅给自己）',
+    sleep_talk: '正在开口说台词的角色动作被排成了打瞌睡或睡觉',
+    missing_punct: '台词末尾缺少句末标点',
   };
   const visLen = (t) => {
     const s = String(t).replace(new RegExp(FLAG_RE.leak.source, 'g'), '').trim();
@@ -1067,7 +1074,7 @@
         ${c.dev ? '<span class="tagdev">开发版</span>' : '<span class="tagprod">正式版</span>'}
         <span class="dim mono">${esc(verLabel(c.version))}</span>
         <span class="sp"></span><button class="linkbtn" data-copylink>${ICON.link}复制链接</button></div>
-      <h1 class="chath">${esc(who)}<small>${c.player_text ? `和 <b>${esc(c.player_name || '玩家')}</b> 的对话` : c.kind === 'resident' ? '主动开口' : '对话'} · ${bjShort(c.at)}</small></h1>
+      <h1 class="chath">${esc(who)}<small>${c.player_text ? `和 <b>${esc(c.player_name || '玩家')}</b> 的对话` : c.kind === 'resident' ? (c.player_name ? `向 <b>${esc(c.player_name)}</b> 主动开口` : '主动开口') : (c.player_name ? `和 <b>${esc(c.player_name)}</b> 的对话` : '对话')} · ${bjShort(c.at)}</small></h1>
       ${flags.length ? `<div class="hurtline pop"><span class="lbl">自动检出</span>${flagChips(flags, 'lg')}</div>` : ''}
       ${chatSibsHTML(c)}</div>`;
   }
@@ -1083,7 +1090,7 @@
     const go = cur ? '' : ` data-goto="${esc(r.calls[0].id)}"`;
     const player = r.player_text
       ? `<div class="brow me"${go}><div class="bub me"><div class="bn">${esc(pname)}</div><p>${esc(r.player_text)}</p></div><span class="av me">${esc(avatarChar(pname))}</span></div>`
-      : `<div class="sysnote"${go}>${r.calls[0].kind === 'resident' ? '居民主动开口' : '没有玩家原话'}</div>`;
+      : `<div class="sysnote"${go}>${r.calls[0].kind === 'resident' ? (r.player_name ? `向 ${esc(r.player_name)} 主动开口` : '居民主动开口') : '没有玩家原话'}</div>`;
     const calls = r.calls.slice().sort(byAt).map((x) => (x.id === c.id ? focusHTML(c, m) : `<div class="brow them" data-goto="${esc(x.id)}"><span class="av">${esc(speakerChar(c))}</span>
         <div class="bub them${(x.flags || []).length ? ' hurt' : ''}"><div class="bn"><span class="kd" style="--kc:${kindCol(x.kind)}"><i></i>${esc(kindName(x.kind))}</span>${flagChips(x.flags)}</div>${replyParas(x.reply_text)}</div></div>`)).join('');
     return `<div class="round${cur ? ' cur' : ''}"><div class="rtime">${bjTime(r.at)}${cur ? '<b>正在看</b>' : ''}</div>${player}${calls}${cur ? quickHTML(c) : ''}</div>`;
@@ -1254,10 +1261,11 @@
     const v = S.lab.verdict;
     const area = c.area || 'theater';
     const what = area === 'chat' ? '这一轮评价' : area === 'background' ? '这次生成评价' : '整场评价';
-    const tail = area === 'theater' ? `<div class="blk" id="lnblk">${lineBlockHTML(m)}</div>` : area === 'chat' ? autoFlagsHTML(c) : `<div class="blk"><div class="rt-h">抽样</div>${sampleNoteHTML('inright') || '<div class="empty-hint">后台生成只按比例抽样保留。</div>'}</div>`;
+    const tail = area === 'theater' ? `${(c.flags && c.flags.length) ? autoFlagsHTML(c) : ''}<div class="blk" id="lnblk">${lineBlockHTML(m)}</div>` : area === 'chat' ? autoFlagsHTML(c) : `<div class="blk"><div class="rt-h">抽样</div>${sampleNoteHTML('inright') || '<div class="empty-hint">后台生成只按比例抽样保留。</div>'}</div>`;
     return `<div class="${fresh ? 'fade' : ''}">
       <div class="blk"><div class="rt-h">${what}<span class="sp"></span><span class="by" id="by">${byText(c.label)}</span></div>
-        <div class="verdict"><button class="good${v === 'good' ? ' on' : ''}" data-v="good">${ICON.good}好<kbd>1</kbd></button><button class="bad${v === 'bad' ? ' on' : ''}" data-v="bad">${ICON.bad}差<kbd>2</kbd></button></div></div>
+        <div class="verdict"><button class="good${v === 'good' ? ' on' : ''}" data-v="good">${ICON.good}好<kbd>1</kbd></button><button class="bad${v === 'bad' ? ' on' : ''}" data-v="bad">${ICON.bad}差<kbd>2</kbd></button></div>
+        <button class="starbtn${S.lab.starred ? ' on' : ''}" data-star="1" title="标记为典型正/负例，供 RSI 脚本拉入本地 _golden_pool 回归集">★ 收入 RSI 黄金回归集<kbd>S</kbd></button></div>
       <div class="blk"><div class="rt-h">问题标签<span class="sp"></span><span class="by">可多选 · 选了即记为差</span></div><div class="tags" id="tags">${tagBtns(S.lab.tags, 'data-tag')}</div></div>
       <div class="blk"><div class="rt-h">备注<span class="sp"></span><span class="saved" id="saveState"></span></div><textarea class="note" id="note" placeholder="哪里不对、想怎么改 prompt……（停笔后自动保存）">${esc(S.lab.note)}</textarea></div>
       ${tail}</div>`;
@@ -1349,13 +1357,13 @@
       for (const k of ['kind', 'version', 'client', 'flag', 'keyword']) S.f[k] = '';
       S.items = []; S.listLoaded = false;
       S.call = c; S.model = buildModel(c);
-      S.lab = { verdict: (c.label && c.label.verdict) || '', tags: ((c.label && c.label.tags) || []).slice(), note: (c.label && c.label.note) || '' };
+      S.lab = { verdict: (c.label && c.label.verdict) || '', tags: ((c.label && c.label.tags) || []).slice(), note: (c.label && c.label.note) || '', starred: !!(c.label && c.label.starred) };
       writeUrl(); renderView(); loadFacets(); loadList(false);
       return;
     }
     S.call = c;
     S.model = buildModel(c);
-    S.lab = { verdict: (c.label && c.label.verdict) || '', tags: ((c.label && c.label.tags) || []).slice(), note: (c.label && c.label.note) || '' };
+    S.lab = { verdict: (c.label && c.label.verdict) || '', tags: ((c.label && c.label.tags) || []).slice(), note: (c.label && c.label.note) || '', starred: !!(c.label && c.label.starred) };
     renderDetail(true);
   }
   function nav(d) {
@@ -1379,7 +1387,7 @@
     const c = S.call;
     if (!c) return;
     const id = c.id;
-    const body = { verdict: S.lab.verdict, tags: S.lab.tags.slice(), note: S.lab.note };
+    const body = { verdict: S.lab.verdict, tags: S.lab.tags.slice(), note: S.lab.note, starred: !!S.lab.starred };
     setSaveState('保存中…', 'dim');
     try {
       const res = await api('label/' + id, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -1407,9 +1415,9 @@
   }
   async function refreshCounts() {
     try {
-      const [all, todo, good, bad, hurt] = await Promise.all([countOf(''), countOf('todo'), countOf('good'), countOf('bad'),
-        S.area === 'chat' ? countOf(S.f.verdict, { flag: 'any' }) : Promise.resolve(null)]);
-      S.counts = { all, todo, good, bad, hurt };
+      const [all, todo, good, bad, starred, hurt] = await Promise.all([countOf(''), countOf('todo'), countOf('good'), countOf('bad'), countOf('starred'),
+        (S.area === 'chat' || S.area === 'theater') ? countOf(S.f.verdict, { flag: 'any' }) : Promise.resolve(null)]);
+      S.counts = { all, todo, good, bad, starred, hurt };
       renderCounts();
     } catch (e) { /* 下次刷新再算 */ }
   }
@@ -1417,6 +1425,12 @@
     if (!S.call) { refuse($('#mid .mid-empty')); return; }
     S.lab.verdict = S.lab.verdict === v ? '' : v;
     $$('.verdict button').forEach((b) => b.classList.toggle('on', b.dataset.v === S.lab.verdict));
+    saveLabel();
+  }
+  function toggleStar() {
+    if (!S.call) { refuse($('#mid .mid-empty')); return; }
+    S.lab.starred = !S.lab.starred;
+    $$('[data-star]').forEach((b) => b.classList.toggle('on', S.lab.starred));
     saveLabel();
   }
   function toggleTag(t, btn) {
@@ -1515,7 +1529,7 @@
       ? ['prompt 版本 · 模型', '调用', '已打标', '好评率', '硬伤率', '失败率', '平均成本', '平均 / P95 耗时', '硬伤']
       : area === 'background'
         ? ['prompt 版本 · 模型', '调用', '失败率', '平均成本', '合计成本', '平均 / P95 耗时', '问题标签']
-        : ['prompt 版本 · 模型', '调用', '已打标', '好评率', '失败率', '平均成本', '平均 / P95 耗时', '最多的问题标签'];
+        : ['prompt 版本 · 模型', '调用', '已打标', '好评率', '硬伤率', '失败率', '平均成本', '平均 / P95 耗时', '硬伤', '最多的问题标签'];
     const right = new Set(['调用', '已打标', '失败率', '平均成本', '合计成本', '平均 / P95 耗时']);
     let lastKind = null;
     const rows = (st.versions || []).map((v) => {
@@ -1701,7 +1715,7 @@
       kpi('缓存命中率', t.inp ? Math.round((t.cached / t.inp) * 1000) / 10 + '%' : '—', `<small>Jev 接管 ${num(t.jev)} 次</small>`, 'cache'),
     ];
     const anom = S.c.anom || [];
-    const anomHTML = anom.length ? `<div class="panel canom pop"><h4>今天的异常<small>${anom.length} 条 · 新出现的会发到飞书</small></h4>${anom.map((a) => `<div class="ca ca-${a.level}"><i></i><span>${esc(a.text)}</span>${a.user_id ? `<button class="chipbtn" data-cuser="${esc(a.user_id)}" title="看这位玩家今天的调用流水">${esc(shortId(a.user_id))}</button>` : ''}</div>`).join('')}</div>` : '';
+    const anomHTML = anom.length ? `<div class="panel canom pop"><h4>今天的异常<small>${anom.length} 条 · 新出现的会发到飞书</small></h4>${anom.map((a) => `<div class="ca ca-${a.level}"><i></i><span>${esc(a.text)}</span>${a.user_id ? `<button class="chipbtn" data-cuser="${esc(a.user_id)}" title="${esc(a.user_id)} · 看这位玩家今天的调用流水">${a.player_name ? `<b>${esc(a.player_name)}</b> · ` : ''}${esc(shortId(a.user_id))}</button>` : ''}</div>`).join('')}</div>` : '';
     const notes = [];
     if (s.assumed) notes.push(`${s.assumed.from} – ${s.assumed.to} 有一部分数据是从 conversations.db 补回来的，那时没有记模型，按 gemini-3.5-flash-lite 计价。`);
     for (const u of s.unpriced || []) notes.push(`模型「${esc(u.model || '空')}」（${esc(u.provider)}）有 ${num(u.n)} 次调用没有价格，成本暂按 0 计，需要补价格表。`);
@@ -1738,7 +1752,7 @@
     const today = bjDate();
     const dayTag = S.c.day === today ? '今天' : S.c.day === shiftDate(today, -1) ? '昨天' : '';
     const prow = (pl.players || []).map((p) => `<tr class="vrow-a${S.c.open === p.user_id ? ' on' : ''}" data-cuser="${esc(p.user_id)}" title="点击展开这位玩家当天的调用流水">
-        <td><span class="mono">${esc(shortId(p.user_id))}</span></td><td class="dim ell" style="max-width:180px">${esc((p.clients || '').split(',').map(prettyClient).join('、'))}</td>
+        <td title="${esc(p.user_id)}">${p.player_name ? `<b class="unm">${esc(p.player_name)}</b> <span class="mono dim">${esc(shortId(p.user_id))}</span>` : `<span class="mono">${esc(shortId(p.user_id))}</span>`}</td><td class="dim ell" style="max-width:180px">${esc((p.clients || '').split(',').map(prettyClient).join('、'))}</td>
         <td class="r">${num(p.n)}</td><td class="r strong">${yen2(p.cost)}</td>
         <td class="r${p.per_hour > hotLine ? ' badc' : ''}" data-tip="只算 Gemini 调用：第一次到最后一次之间 ${p.hours.toFixed(1)} 小时（人物生成按单计，不算进来）">${p.per_hour ? yen2(p.per_hour) + '/时' : '—'}</td>
         <td><div class="ttop">${p.top.map((x) => `<span>${esc(x.name)}<b>${yen2(x.cost)}</b></span>`).join('')}</div></td>
@@ -1869,6 +1883,7 @@
       return;
     }
     if (d.v) return setVerdict(d.v);
+    if (d.star) return toggleStar();
     if (d.tag) return toggleTag(d.tag, T);
     if (d.ltag) {
       const dr = S.ldraft || (S.ldraft = { tags: [], note: '' });
@@ -1926,6 +1941,7 @@
     else if (k === 'k') { ev.preventDefault(); nav(-1); }
     else if (k === '1') setVerdict('good');
     else if (k === '2') setVerdict('bad');
+    else if (k === 's') toggleStar();
     else if (k === '/') { ev.preventDefault(); const q = $('#q'); if (q) q.focus(); }
   });
   window.addEventListener('hashchange', () => {

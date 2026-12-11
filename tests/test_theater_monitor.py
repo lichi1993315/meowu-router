@@ -170,3 +170,72 @@ def test_board_requires_login_and_saves_labels(board):
     assert board(f"/theater/api/label/{ident}", "verdict=good", cookie, "application/x-www-form-urlencoded")[0] == 400
     assert board("/theater/api/call/0000000000000000", cookie=cookie)[0] == 404
     assert board("/theater/static/../theater_store.py", cookie=cookie)[0] == 404
+
+
+def test_rsi_flags_and_hotfix_manifest(tmp_path, monkeypatch, board):
+    """验证语义版本号识别、小剧场硬伤自动标记、黄金集星标筛选，以及免登录热更灰度分发接口。"""
+    import gzip
+    import theater_prompts
+
+    # 1. 验证新语义版本格式识别与小剧场硬伤自动检测（撞名、漏必用词、括号动作、说话打瞌睡、漏句末标点）
+    ver_kind = theater_store.classify({"prompt_cache_key": "lumina-live:v13-5d02a1c8"})
+    assert ver_kind == ("live", "v13-5d02a1c8")
+
+    collision_prompt = (
+        "# 故事骨架：21 抢功与甩锅\n\n"
+        "## A：小黑（猫，抢功猫）\n## B：浪花（猫，抢功猫）\n\n"
+        "# 必须用上的素材\n- 夸的东西（物）：「鱼汤」\n- 不在场的那位（角色）：「小黑」\n\n"
+        "# 这一场的话题\n「鱼汤」是玩家选的话题。"
+    )
+    out = tmp_path / "out_rsi"
+    write_call(out, "u-rsi", "bad.jsonl",
+               {"prompt_cache_key": "lumina-live:v2-abcd1234", "messages": [{"role": "user", "content": collision_prompt}]},
+               tool_answer({"lines": [{"who": "A", "say": "（小声）味道真不错呀", "do": "doze"},
+                                      {"who": "B", "say": "怪小黑吧！", "do": "talk"}]}))
+    with closing(theater_store.connect(str(tmp_path / "rsi.db"))) as db:
+        assert theater_store.ingest(db, out) == 1
+        items = theater_store.list_calls(db, {"version": "v2-abcd1234"})["items"]
+        assert len(items) == 1
+        flags = items[0]["flags"]
+        for expected in ("missing_word", "actor_collision", "sleep_talk", "missing_punct", "bracket"):
+            assert expected in flags
+        # 测试 starred 保存与按 verdict=starred 筛选
+        cid = items[0]["id"]
+        saved = theater_store.save_label(db, cid, "tester", verdict="bad", tags=["逻辑不通"], note="撞名了", starred=True)
+        assert saved["label"]["starred"] is True
+        assert theater_store.list_calls(db, {"verdict": "starred"})["total"] == 1
+
+    # 2. 验证公开热更接口 /theater/prompts/manifest（免 Cookie 登录 + 按 uid 稳定灰度 + 防路径穿越）
+    pdir = tmp_path / "prompts"
+    pdir.mkdir()
+    monkeypatch.setenv("THEATER_PROMPT_DIR", str(pdir))
+    gz_payload = gzip.compress(b'{"sourceSha":"v2-abcd1234"}')
+    (pdir / "live-v1-11112222.json.gz").write_bytes(gz_payload)
+    (pdir / "live-v2-abcd1234.json.gz").write_bytes(gz_payload)
+    (pdir / "manifest.json").write_text(json.dumps({
+        "updatedAt": "2026-12-02T00:00:00Z",
+        "contracts": {
+            "1": {
+                "live": {
+                    "stable": {"version": "v1-11112222", "sha256": "s1", "gzBytes": len(gz_payload), "file": "live-v1-11112222.json.gz"},
+                    "canary": {"version": "v2-abcd1234", "sha256": "s2", "gzBytes": len(gz_payload), "file": "live-v2-abcd1234.json.gz", "percent": 50},
+                }
+            }
+        }
+    }), encoding="utf-8")
+
+    # 未登录直接请求 manifest 应返回 200，且 50% 灰度应能分流出 stable 与 canary 两种桶
+    seen_channels = set()
+    for i in range(30):
+        st, _, raw = board(f"/theater/prompts/manifest?contract=1&uid=player-{i}")
+        assert st == 200
+        seen_channels.add(json.loads(raw)["bundles"]["live"]["channel"])
+    assert seen_channels == {"stable", "canary"}
+
+    # 下载合法热更包成功，非法文件名或目录穿越返回 404
+    assert gzip.decompress(theater_prompts.read_bundle_bytes("live-v2-abcd1234.json.gz")) == b'{"sourceSha":"v2-abcd1234"}'
+    (pdir / "recap-v1-00001111.json.gz").write_bytes(b"ascii-bytes-for-text-fixture")
+    st_ok, hdrs, raw_dl = board("/theater/prompts/recap-v1-00001111.json.gz")
+    assert st_ok == 200 and raw_dl == "ascii-bytes-for-text-fixture" and "immutable" in hdrs.get("Cache-Control", "")
+    assert board("/theater/prompts/../manifest.json")[0] == 404
+    assert board("/theater/prompts/evil.txt")[0] == 404

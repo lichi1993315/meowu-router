@@ -31,8 +31,12 @@ BACKGROUND_PERCENT = float(os.getenv("AI_BACKGROUND_PERCENT", "5"))
 
 # what the player sees, per kind: one-line cap in characters
 LENGTH_CAP = {"cat_reply": 30, "resident": 44, "station": 30}
+# 玩家对话与小剧场共用的自动硬伤名称字典（小剧场新增：缺必用词、不在场撞名、说话打瞌睡、缺句末标点）
+CHAT_FLAG_KEYS = ("leak", "bracket", "long", "emoji", "traditional", "empty", "master")
+THEATER_FLAG_KEYS = ("missing_word", "actor_collision", "sleep_talk", "missing_punct", "bracket", "leak", "long", "emoji", "empty")
 FLAG_NAMES = {"leak": "格式泄漏", "bracket": "括号动作", "long": "超长", "emoji": "emoji", "traditional": "繁体字",
-              "empty": "空回复", "master": "叫了主人"}
+              "empty": "空回复", "master": "叫了主人", "missing_word": "缺必用词", "actor_collision": "不在场撞名",
+              "sleep_talk": "说话打瞌睡", "missing_punct": "缺句末标点"}
 
 
 def _text(content):
@@ -63,6 +67,54 @@ def _version(key, pattern):
     return m.group(1) if m else ""
 
 
+_INVALID_PLAYER_NAMES = {"", "无", "暂无", "没有", "未知", "玩家", "人类", "主人", "none", "null", "anonymous_user"}
+
+
+def _clean_player_name(raw):
+    """清洗提取到的玩家昵称，过滤明显占位词（如“无（岛上的玩家都不是你的主人）”或默认“人类”）。"""
+    name = str(raw or "").strip().strip("「」『』《》\"'`* ")
+    if not name:
+        return ""
+    low = name.lower()
+    if low in _INVALID_PLAYER_NAMES or name.startswith("无（") or name.startswith("无("):
+        return ""
+    return name[:40]
+
+
+def _player_name_in(prompt):
+    """从各类提示词中提取玩家真实昵称（居民聊天、小剧场汇报、猫人设主人、用户资料等）。"""
+    for pattern in (
+        r"^-\s*玩家名字[：:]\s*([^\n]+)$",
+        r"^-\s*Player(?:'s)?\s+name\s*:\s*([^\n]+)$",
+        r"主人的名字是「([^」\n]{1,40})」",
+        r"^-\s*\*\*主人\*\*[：:]\s*([^\n*]+)$",
+    ):
+        m = re.search(pattern, prompt, re.M | re.I)
+        if m:
+            name = _clean_player_name(m.group(1))
+            if name:
+                return name
+    # 从 <user_profile> JSON 或键值行里兜底提取
+    prof = re.search(r"<user_profile>([\s\S]{0,1200}?)</user_profile>", prompt)
+    if prof:
+        block = prof.group(1)
+        for pat in (r'"(?:name|nickname)"\s*:\s*"([^"\n]{1,40})"', r'(?:名字|昵称|name|nickname)[：:]\s*([^\n,，;；]{1,40})'):
+            m = re.search(pat, block, re.I)
+            if m:
+                name = _clean_player_name(m.group(1))
+                if name:
+                    return name
+    return ""
+
+
+def player_name_of(kind, body):
+    """从任意 LLM 请求体（聊天、小剧场、后台生成）中提取玩家真实昵称，提取不到返回空串。"""
+    if not isinstance(body, dict):
+        return ""
+    name, _ = player_said(kind, body)
+    return _clean_player_name(name)
+
+
 def player_said(kind, body):
     """(player name, what the player typed) of a chat request, ('', '') when there is none."""
     prompt = _all_text(body)
@@ -70,20 +122,25 @@ def player_said(kind, body):
         try:
             data = json.loads(_last_user(body))
             if isinstance(data, dict) and isinstance(data.get("message"), str):
-                return "", data["message"].strip()
+                # 驿站领养 JSON 里带 player.name，优先作为玩家真实昵称
+                player = data.get("player")
+                name = _clean_player_name(player.get("name")) if isinstance(player, dict) else ""
+                return name or _player_name_in(prompt), data["message"].strip()
         except ValueError:
             pass
     queries = re.findall(r"<user_query>([\s\S]*?)</user_query>", prompt)
     if queries:
         name, _, said = queries[-1].strip().partition(": ")
-        return (name, said.strip()) if said else ("", name)
+        if said:
+            return _clean_player_name(name) or _player_name_in(prompt), said.strip()
+        return _player_name_in(prompt), name
     m = re.search(r"<current_mission>\s*\n([^\n<:：]{1,40}): ([^\n]+)", prompt)
     if m:
-        return m.group(1).strip(), m.group(2).strip()
+        return _clean_player_name(m.group(1)) or _player_name_in(prompt), m.group(2).strip()
     m = re.search(r"#\s*玩家(?:刚刚|刚|这次)[^\n]*\n+「([\s\S]{0,2000}?)」\s*(?:\n|$)", prompt)
     if m:
-        return "", m.group(1).strip()
-    return "", ""
+        return _player_name_in(prompt), m.group(1).strip()
+    return _player_name_in(prompt), ""
 
 
 def classify(body, path="", sample=True):
