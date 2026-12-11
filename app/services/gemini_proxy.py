@@ -17,7 +17,9 @@ from app.core.config import (
     GEMINI_SDK_URL,
     SKYWALK_GEMINI_API_KEY,
     SKYWALK_GEMINI_BASE_URL,
-    SKYWALK_GEMINI_TIMEOUT_SECONDS,
+    TEXT_RELAY_TIMEOUT_SECONDS,
+    XCODEBEST_API_KEY,
+    XCODEBEST_BASE_URL,
 )
 from app.core.logging import log
 from app.services import sessions
@@ -308,19 +310,44 @@ def _resolve_litellm_transport(
     return litellm_model, provider, api_base
 
 
-def _server_text_upstream(
-    provider: str,
-    api_key: str | None,
-    api_base: str | None,
-) -> tuple[str | None, str | None]:
-    """Route server-credential Gemini text chat through Skywalk when configured.
+def _server_text_relay(provider: str, api_base: str | None) -> dict[str, str] | None:
+    """Pick the relay for server-credential Gemini text chat, if one is configured.
 
-    A client-supplied api_base keeps its own route. LiteLLM caches its httpx
-    client per provider, so the relay connection is kept alive across calls.
+    xcodebest (OpenAI-compatible) wins over Skywalk (Gemini-native). A
+    client-supplied api_base keeps its own route. LiteLLM caches its httpx
+    client per provider, so relay connections are kept alive across calls.
     """
-    if provider in {"gemini", "vertex_ai"} and SKYWALK_GEMINI_API_KEY and not api_base:
-        return SKYWALK_GEMINI_API_KEY, SKYWALK_GEMINI_BASE_URL
-    return api_key, api_base
+    if provider not in {"gemini", "vertex_ai"} or api_base:
+        return None
+    if XCODEBEST_API_KEY:
+        return {"name": "xcodebest", "protocol": "openai",
+                "api_key": XCODEBEST_API_KEY, "api_base": XCODEBEST_BASE_URL}
+    if SKYWALK_GEMINI_API_KEY:
+        return {"name": "skywalk", "protocol": "gemini",
+                "api_key": SKYWALK_GEMINI_API_KEY, "api_base": SKYWALK_GEMINI_BASE_URL}
+    return None
+
+
+def _relay_litellm_kwargs(
+    request_json: dict[str, Any],
+    relay: dict[str, str],
+    litellm_model: str,
+    api_version: str | None,
+) -> dict[str, Any]:
+    model = _strip_litellm_provider_prefix(litellm_model)
+    kwargs = _build_litellm_kwargs(
+        request_json,
+        litellm_model=f"{relay['protocol']}/{model}",
+        provider=relay["protocol"],
+        api_key=relay["api_key"],
+        api_base=relay["api_base"],
+        api_version=api_version,
+    )
+    if relay["protocol"] == "openai" and kwargs.get("tools"):
+        # The relay forwards to Gemini, which rejects some JSON-schema keywords.
+        kwargs["tools"] = _sanitize_openai_tools_for_gemini(kwargs["tools"])
+    kwargs["timeout"] = TEXT_RELAY_TIMEOUT_SECONDS
+    return kwargs
 
 
 def _resolve_gemini_image_model(model: str | None, provider: str | None) -> str:
@@ -950,26 +977,21 @@ async def handle_chat_completions(
                 api_version=api_version,
             )
 
-        relay_key, relay_base = (
-            _server_text_upstream(provider, upstream_api_key, upstream_api_base)
-            if not use_client_model
-            else (upstream_api_key, upstream_api_base)
-        )
+        relay = None if use_client_model else _server_text_relay(provider, upstream_api_base)
         response_json = None
-        if relay_base != upstream_api_base:
-            # Skywalk first; any error or a slow answer falls back to Vertex.
-            relay_kwargs = _kwargs_for(relay_key, relay_base)
-            relay_kwargs["timeout"] = SKYWALK_GEMINI_TIMEOUT_SECONDS
+        if relay:
+            # Relay first; any error or a slow answer falls back to Vertex.
             try:
+                relay_kwargs = _relay_litellm_kwargs(request_json, relay, litellm_model, api_version)
                 response_json = await asyncio.wait_for(
                     _call_litellm_chat_completion(relay_kwargs),
-                    timeout=SKYWALK_GEMINI_TIMEOUT_SECONDS + 0.5,
+                    timeout=TEXT_RELAY_TIMEOUT_SECONDS,
                 )
                 response_status = 200
             except Exception as exc:
                 reason = "timeout" if isinstance(exc, asyncio.TimeoutError) else type(exc).__name__
-                detail = _redact_secret_text(str(exc), relay_key)[:300]
-                log(f"Skywalk text call failed ({reason}: {detail}); falling back to Vertex")
+                detail = _redact_secret_text(str(exc), relay["api_key"])[:300]
+                log(f"{relay['name']} text call failed ({reason}: {detail}); falling back to Vertex")
                 response_json = None
 
         if response_json is None:

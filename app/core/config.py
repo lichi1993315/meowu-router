@@ -37,8 +37,18 @@ SKYWALK_GEMINI_BASE_URL = (
     if _skywalk_base_url.endswith("/v1beta")
     else f"{_skywalk_base_url}/v1beta"
 )
-# A Skywalk call that errors or exceeds this many seconds is retried on Vertex.
-SKYWALK_GEMINI_TIMEOUT_SECONDS = float(os.getenv("SKYWALK_GEMINI_TIMEOUT_SECONDS", "5"))
+# xcodebest (OpenAI-compatible) takes precedence over Skywalk when its key is set.
+# Use the direct line: the Cloudflare entry caps upstream waits at 100 s.
+XCODEBEST_API_KEY = os.getenv("XCODEBEST_API_KEY", "").strip()
+XCODEBEST_BASE_URL = (
+    os.getenv("XCODEBEST_BASE_URL", "").strip() or "https://ovh.xcodebest.com/v1"
+).rstrip("/")
+# A relay call that errors or exceeds this many seconds is retried on Vertex.
+TEXT_RELAY_TIMEOUT_SECONDS = float(
+    os.getenv("TEXT_RELAY_TIMEOUT_SECONDS", "").strip()
+    or os.getenv("SKYWALK_GEMINI_TIMEOUT_SECONDS", "").strip()
+    or "4"
+)
 
 PORT = int(os.getenv("PORT", "8000"))
 DB_PATH = os.getenv("DB_PATH", "/app/data/conversations.db")

@@ -71,28 +71,34 @@ def test_client_vertex_uses_api_key_transport_and_custom_url() -> None:
     )
 
 
-def test_server_text_goes_through_skywalk_when_configured(monkeypatch) -> None:
+def test_server_text_relay_prefers_xcodebest_then_skywalk(monkeypatch) -> None:
     monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_API_KEY", "skywalk-key")
-    monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_BASE_URL", "https://relay.test/v1beta")
+    monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_BASE_URL", "https://sky.test/v1beta")
+    monkeypatch.setattr(gemini_proxy, "XCODEBEST_API_KEY", "xcode-key")
+    monkeypatch.setattr(gemini_proxy, "XCODEBEST_BASE_URL", "https://xc.test/v1")
 
-    assert gemini_proxy._server_text_upstream("vertex_ai", "vertex-key", None) == (
-        "skywalk-key",
-        "https://relay.test/v1beta",
-    )
+    assert gemini_proxy._server_text_relay("vertex_ai", None)["name"] == "xcodebest"
+    monkeypatch.setattr(gemini_proxy, "XCODEBEST_API_KEY", "")
+    assert gemini_proxy._server_text_relay("vertex_ai", None)["name"] == "skywalk"
     # A client-chosen api_base and non-Gemini providers keep their own route.
-    assert gemini_proxy._server_text_upstream("vertex_ai", "vertex-key", "https://c.test") == (
-        "vertex-key",
-        "https://c.test",
-    )
-    assert gemini_proxy._server_text_upstream("openai", None, None) == (None, None)
-
-
-def test_server_text_stays_on_vertex_without_skywalk_key(monkeypatch) -> None:
+    assert gemini_proxy._server_text_relay("vertex_ai", "https://c.test") is None
+    assert gemini_proxy._server_text_relay("openai", None) is None
     monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_API_KEY", "")
-    assert gemini_proxy._server_text_upstream("vertex_ai", "vertex-key", None) == (
-        "vertex-key",
-        None,
-    )
+    assert gemini_proxy._server_text_relay("vertex_ai", None) is None
+
+
+def test_xcodebest_kwargs_use_openai_protocol_and_gemini_safe_tools() -> None:
+    relay = {"name": "xcodebest", "protocol": "openai", "api_key": "k", "api_base": "https://xc.test/v1"}
+    body = {
+        "model": "gemini-3.5-flash-lite",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+            "type": "object", "properties": {"x": {"anyOf": [{"type": "string"}, {"type": "null"}]}}}}}],
+    }
+    kw = gemini_proxy._relay_litellm_kwargs(body, relay, "vertex_ai/gemini-3.5-flash-lite", None)
+    assert kw["model"] == "openai/gemini-3.5-flash-lite"
+    assert kw["api_base"] == "https://xc.test/v1"
+    assert "anyOf" not in json.dumps(kw["tools"])
 
 
 def _chat_request(body: dict):
@@ -112,9 +118,10 @@ def _run_chat_with_upstreams(monkeypatch, relay_behavior):
 
     monkeypatch.setattr(gemini_proxy, "GEMINI_API_KEY", "vertex-key")
     monkeypatch.setattr(gemini_proxy, "GEMINI_SDK_URL", "https://vertex.test")
+    monkeypatch.setattr(gemini_proxy, "XCODEBEST_API_KEY", "")
     monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_API_KEY", "skywalk-key")
     monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_BASE_URL", "https://relay.test/v1beta")
-    monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(gemini_proxy, "TEXT_RELAY_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(gemini_proxy, "DEFAULT_LLM_PROVIDER", "vertex_ai")  # as in production
     monkeypatch.setattr(gemini_proxy.sessions, "build_log_filepath", lambda *_a, **_k: ("x", "t"))
 
