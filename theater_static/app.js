@@ -105,6 +105,8 @@
     bad: '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="currentColor" opacity=".18"/><path d="M8.5 8.5l7 7M15.5 8.5l-7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>',
     copy: '<svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><rect x="6.5" y="6.5" width="10" height="10" rx="3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M13 4.2A2.5 2.5 0 0 0 10.8 3H5.5A2.5 2.5 0 0 0 3 5.5v5.3A2.5 2.5 0 0 0 4.2 13" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>',
     refresh: '<svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.8-4.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M16.5 3.5v3.8h-3.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    chev: '<svg viewBox="0 0 20 20" width="12" height="12" aria-hidden="true"><path d="M7.5 4.5L13 10l-5.5 5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    filter: '<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M3.5 5h13M6 10h8M8.5 15h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
     link: '<svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><path d="M8.5 11.5a3.5 3.5 0 0 0 5 0l2.5-2.5a3.5 3.5 0 0 0-5-5L10 5M11.5 8.5a3.5 3.5 0 0 0-5 0L4 11a3.5 3.5 0 0 0 5 5l1-1" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
     // 区域：幕布 / 对话气泡 / 夜里写的本子
     theater: '<svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M3 4.5Q3 3 4.5 3h11Q17 3 17 4.5V6Q14.5 7.6 12 6Q10 7.6 8 6Q5.5 7.6 3 6Z" fill="currentColor"/><path d="M3 6.5c2.2.6 2.8 5 3.6 10.5H4.4Q3 17 3 15.6Z M17 6.5c-2.2.6-2.8 5-3.6 10.5h2.2Q17 17 17 15.6Z" fill="currentColor" opacity=".55"/><ellipse cx="10" cy="15.6" rx="2.6" ry="1" fill="currentColor" opacity=".55"/></svg>',
@@ -158,6 +160,7 @@
     f: { q: '', verdict: '', date: bjDate(), kind: '', version: '', client: '', user_id: '', dev: '', error: '', flag: '', keyword: '' },
     facets: null, tags: DEFAULT_TAGS, areaCounts: {},
     items: [], total: 0, cost: 0, counts: {}, listLoaded: false, listTok: 0,
+    fopen: localStorage.getItem('theater.filters.open') === '1',
     sel: null, call: null, model: null, callTok: 0, callLoading: false, callError: null,
     lab: { verdict: '', tags: [], note: '', starred: false },
     selLine: null, ldraft: null,
@@ -325,8 +328,20 @@
     const fc = S.facets || { kinds: [], versions: [], clients: [] };
     const today = bjDate();
     const dateTag = !f.date ? '' : f.date === today ? '今天' : f.date === shiftDate(today, -1) ? '昨天' : f.date === shiftDate(today, -2) ? '前天' : '';
-    el.innerHTML = `
-      <label class="search">${ICON.search}<input id="q" type="search" autocomplete="off" placeholder="${S.area === 'chat' ? '搜玩家原话 / 回复 / 名字 / 玩家 id' : S.area === 'background' ? '搜标题 / 内容 / 玩家 id' : '搜玩家 id / 标题 / 台词 / 话题 / 素材'}" value="${esc(f.q)}"><kbd>/</kbd></label>
+    const active = activeFilters(fc, dateTag);
+    const top = `<div class="ftop"><label class="search">${ICON.search}<input id="q" type="search" autocomplete="off" placeholder="${S.area === 'chat' ? '搜玩家原话 / 回复 / 名字 / 玩家 id' : S.area === 'background' ? '搜标题 / 内容 / 玩家 id' : '搜玩家 id / 标题 / 台词 / 话题 / 素材'}" value="${esc(f.q)}"><kbd>/</kbd></label>
+      <button class="ftoggle${S.fopen ? ' on' : ''}" data-ftoggle title="${S.fopen ? '收起筛选' : '展开筛选'}">${ICON.filter}筛选${active.length ? `<span class="n">${active.length}</span>` : ''}<span class="chev">${ICON.chev}</span></button></div>`;
+    const pins = `${f.keyword ? `<div class="fuser kw pop">只看话题<b>「${esc(f.keyword)}」</b><span class="sp"></span><button data-clearkw title="取消这个筛选">✕</button></div>` : ''}
+      ${f.user_id ? `<div class="fuser pop">只看玩家 ${userTagHTML(userNameOf(f.user_id), f.user_id, '')}<button data-clearuser title="取消这个筛选">✕</button></div>` : ''}`;
+    if (!S.fopen) {
+      const vName = { '': '全部', todo: '待打标', good: '好', bad: '差', starred: '★黄金' }[f.verdict] || '全部';
+      const vKey = { '': 'all', todo: 'todo', good: 'good', bad: 'bad', starred: 'starred' }[f.verdict] || 'all';
+      el.innerHTML = `${top}
+        <button class="fsum" data-ftoggle title="展开筛选"><b>${esc(f.date ? dateTag || f.date : '全部日期')}</b><span class="sepd">·</span><span>${vName} <span class="mono" data-cnt="${vKey}">${S.counts[vKey] ?? ''}</span></span>${active.filter((a) => a.key !== 'date' && a.key !== 'verdict').map((a) => `<span class="sepd">·</span><span class="fchip">${esc(a.text)}</span>`).join('')}</button>
+        ${pins}`;
+      return;
+    }
+    el.innerHTML = `${top}
       <div class="seg-switch" id="vseg">${[['', '全部', 'all'], ['todo', '待打标', 'todo'], ['good', '好', 'good'], ['bad', '差', 'bad'], ['starred', '★黄金', 'starred']].map(([k, t, c]) => `<button data-fv="${k}" class="${f.verdict === k ? 'on' : ''}">${t}<span class="n" data-cnt="${c}">${S.counts[c] ?? ''}</span></button>`).join('')}</div>
       <div class="datebar${f.date ? '' : ' all'}">
         <span class="lbl">日期</span>
@@ -346,8 +361,21 @@
       </div>
       ${(S.area === 'chat' || S.area === 'theater') ? hurtBarHTML() : ''}
       ${S.area === 'background' ? sampleNoteHTML('fsample') : ''}
-      ${f.keyword ? `<div class="fuser kw pop">只看话题<b>「${esc(f.keyword)}」</b><span class="sp"></span><button data-clearkw title="取消这个筛选">✕</button></div>` : ''}
-      ${f.user_id ? `<div class="fuser pop">只看玩家 ${userTagHTML(userNameOf(f.user_id), f.user_id, '')}<button data-clearuser title="取消这个筛选">✕</button></div>` : ''}`;
+      ${pins}`;
+  }
+  // 收起时摘要里要提到的筛选（不含搜索框、玩家、话题：那三个另有显示）
+  function activeFilters(fc, dateTag) {
+    const f = S.f, out = [];
+    if (f.date && f.date !== bjDate()) out.push({ key: 'date', text: dateTag || f.date });
+    if (!f.date) out.push({ key: 'date', text: '全部日期' });
+    if (f.verdict) out.push({ key: 'verdict', text: f.verdict });
+    if (f.kind) out.push({ key: 'kind', text: ((fc.kinds || []).find((k) => k.id === f.kind) || {}).name || kindName(f.kind) });
+    if (f.version) out.push({ key: 'version', text: '版本 ' + f.version });
+    if (f.client) out.push({ key: 'client', text: prettyClient(f.client) });
+    if (f.dev) out.push({ key: 'dev', text: f.dev === '1' ? '开发版' : '正式版' });
+    if (f.error === '1') out.push({ key: 'error', text: '只看出错' });
+    if (f.flag) out.push({ key: 'flag', text: f.flag === 'any' ? '有硬伤' : FLAG_NAME[f.flag] || f.flag });
+    return out;
   }
   // 玩家对话：硬伤筛选（不限 / 任意硬伤 / 各项）
   function hurtBarHTML() {
@@ -1777,7 +1805,7 @@
 
   /* ═════════════ 事件 ═════════════ */
   let qTimer = null;
-  const SEL = '[data-tab],[data-refresh],[data-fv],[data-fd],[data-ferr],[data-dshift],[data-dall],[data-fclear],[data-clearuser],.card[data-id],[data-goto],[data-copy],[data-copylink],[data-onlyuser],[data-sec],[data-secall],[data-om],[data-params],.ln,[data-v],[data-tag],[data-ltag],[data-lsave],[data-lclose],[data-ldel],[data-jump],[data-days],[data-statver],button[data-area],[data-fflag],[data-fkw],[data-clearkw],[data-statkw],[data-statq],[data-cdays],[data-cdev],[data-crange],[data-cdshift],[data-cuser],[data-ckind]';
+  const SEL = '[data-ftoggle],[data-tab],[data-refresh],[data-fv],[data-fd],[data-ferr],[data-dshift],[data-dall],[data-fclear],[data-clearuser],.card[data-id],[data-goto],[data-copy],[data-copylink],[data-onlyuser],[data-sec],[data-secall],[data-om],[data-params],.ln,[data-v],[data-tag],[data-ltag],[data-lsave],[data-lclose],[data-ldel],[data-jump],[data-days],[data-statver],button[data-area],[data-fflag],[data-fkw],[data-clearkw],[data-statkw],[data-statq],[data-cdays],[data-cdev],[data-crange],[data-cdshift],[data-cuser],[data-ckind]';
   function setArea(area) {
     if (S.tab === 'cost' && AREA_IDS.includes(area)) { S.tab = 'calls'; if (area === S.area) { writeUrl(); renderView(); loadList(false); return; } }
     if (area === S.area || !AREA_IDS.includes(area)) return;
@@ -1796,6 +1824,12 @@
     const d = T.dataset;
     if (T.getAttribute('aria-disabled') === 'true') { refuse(T); return; }
     if (d.area && T.tagName === 'BUTTON') return setArea(d.area);
+    if (d.ftoggle != null) {
+      S.fopen = !S.fopen;
+      localStorage.setItem('theater.filters.open', S.fopen ? '1' : '0');
+      renderFilters();
+      return;
+    }
     if (d.fflag != null) return setFilter('flag', S.f.flag === d.fflag && d.fflag ? '' : d.fflag);
     if (d.fkw) {
       if (S.f.keyword === d.fkw) { refuse(T); toast('已经只看这个话题了'); return; }

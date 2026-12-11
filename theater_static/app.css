@@ -822,3 +822,18 @@ button.kwr:hover{background:var(--s3)}
 .ctl-r .r{text-align:right}
 .ctl-r .bad{color:var(--seal)}
 .st-cost .badc{color:var(--seal)}
+
+/* ───────── 筛选可折叠 ───────── */
+.ftop{display:flex;gap:6px}
+.ftop .search{flex:1;min-width:0}
+.ftoggle{flex:none;display:inline-flex;align-items:center;gap:5px;height:38px;padding:0 10px;border-radius:12px;background:var(--s2);color:var(--t2);font-size:12.5px;transition:background .2s,color .2s}
+.ftoggle:hover{color:var(--t1);background:var(--s3)}
+.ftoggle .n{min-width:16px;height:16px;padding:0 4px;border-radius:8px;background:var(--ac-bg);color:var(--ac);font-size:11px;font-family:var(--mono);display:inline-grid;place-items:center}
+.ftoggle .chev{display:inline-grid;place-items:center;color:var(--t3);transform:rotate(90deg);transition:transform .2s var(--ease)}
+.ftoggle.on .chev{transform:rotate(-90deg)}
+.fsum{display:flex;align-items:center;gap:6px;min-height:28px;padding:0 10px;border-radius:9px;color:var(--t3);font-size:12px;text-align:left;flex-wrap:wrap;transition:background .2s}
+.fsum:hover{background:var(--s2)}
+.fsum b{color:var(--t2);font-weight:600}
+.fsum .mono{color:var(--t3);font-size:11px}
+.fsum .fchip{color:var(--ac)}
+.fsum .sepd{color:var(--s4)}
