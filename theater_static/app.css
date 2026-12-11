@@ -837,3 +837,69 @@ button.kwr:hover{background:var(--s3)}
 .fsum .mono{color:var(--t3);font-size:11px}
 .fsum .fchip{color:var(--ac)}
 .fsum .sepd{color:var(--s4)}
+
+/* ───────── 玩家对话：玩家 → 一段段对话 ───────── */
+.A-count .linkbtn{height:20px;padding:0 6px;font-size:11.5px}
+.pl{margin-bottom:2px}
+.plh{display:flex;align-items:center;gap:8px;padding:9px 10px 9px 12px;border-radius:12px;cursor:pointer;transition:background .15s}
+.plh:hover{background:var(--s2)}
+.pl.open>.plh{background:var(--s2)}
+.plh .av{width:24px;height:24px;font-size:11.5px;background:rgba(126,203,198,.24);color:var(--teal)}
+.pln{display:flex;flex-direction:column;min-width:0;line-height:1.3}
+.pln b{font-size:14px;color:var(--t1);font-weight:700}
+.pln .mono{font-size:10.5px;white-space:nowrap}
+.plc{flex:none;font-size:11.5px;color:var(--t3);font-variant-numeric:tabular-nums}
+.plh .pill{height:20px;padding:0 7px;font-size:11px}
+.plonly{flex:none;height:22px;padding:0 7px;border-radius:7px;font-size:11.5px;color:var(--t3);opacity:0;transition:opacity .15s,background .15s,color .15s}
+.plh:hover .plonly{opacity:1}
+.plonly:hover{background:var(--s4);color:var(--t1)}
+.plh .chev{flex:none;width:14px;display:inline-grid;place-items:center;color:var(--t3);transition:transform .2s var(--ease)}
+.pl.open .plh .chev{transform:rotate(90deg)}
+.pls{padding:4px 0 8px 14px;animation:popIn .25s var(--ui-in) both}
+.ses{position:relative;padding:10px 12px 10px 14px;border-radius:12px;cursor:pointer;transition:background .15s;margin-bottom:2px}
+.ses:hover{background:var(--s2)}
+.ses.on{background:var(--s3)}
+.ses.on::before{content:"";position:absolute;left:4px;top:14px;bottom:14px;width:3px;border-radius:3px;background:var(--ac);animation:popIn .3s var(--ui-in) both}
+.ses.hurt{background:linear-gradient(90deg,rgba(239,122,98,.09),transparent 70%)}
+.ses.hurt:hover{background:linear-gradient(90deg,rgba(239,122,98,.12),var(--s2) 70%)}
+.ses.hurt.on{background:linear-gradient(90deg,rgba(239,122,98,.14),var(--s3) 70%)}
+.ses .t{display:flex;align-items:center;gap:6px}
+.ses .tm{font-size:13px;font-weight:700;color:var(--t1);font-variant-numeric:tabular-nums;white-space:nowrap}
+.ses .tm small{margin-left:6px;font-size:11px;font-weight:400;color:var(--t3)}
+.ses .pill{height:20px;padding:0 7px;font-size:11px}
+.ses .spk{display:flex;flex-wrap:wrap;gap:4px 10px;margin-top:5px;font-size:12px;color:var(--t2)}
+.ses .sp1{display:inline-flex;align-items:center;gap:4px}
+.ses .sp1 .av{width:16px;height:16px;font-size:9.5px;background:var(--s4);color:var(--t1)}
+.ses .said{margin-top:5px;font-size:13px;color:var(--t1);line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.ses .said .dots{color:var(--t3);margin:0 2px}
+.ses .said .open{font-size:12px;color:var(--t3)}
+.ses .s{display:flex;align-items:center;gap:8px;margin-top:5px;font-size:11.5px;color:var(--t3)}
+.ses .s b{color:var(--t2);font-weight:500;font-variant-numeric:tabular-nums}
+.hurtn{color:var(--seal)}
+.spkchg{display:flex;align-items:center;justify-content:center;gap:6px;margin:10px 0 2px;font-size:11.5px;color:var(--t3)}
+.spkchg .av{width:18px;height:18px;font-size:10px}
+.spkchg b{color:var(--t2);font-weight:600}
+
+/* ───────── 玩家对话：排序 ───────── */
+.A-count{flex-wrap:wrap;row-gap:6px;align-items:center}
+.psort{flex-basis:100%;display:flex;align-items:center;gap:2px}
+.psort .lbl{margin-right:4px}
+.psort button{height:22px;padding:0 8px;border-radius:7px;font-size:11.5px;color:var(--t3);transition:background .15s,color .15s}
+.psort button:hover{color:var(--t1)}
+.psort button.on{background:var(--s3);color:var(--t1)}
+
+/* ───────── 统计：玩家聊了多少 ───────── */
+.chp{margin-top:22px}
+.chms{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.chm{padding:12px 14px;border-radius:14px;background:var(--s3)}
+.chm label{font-size:12.5px;color:var(--t2);cursor:help}
+.chv{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:8px}
+.chv small{display:block;font-size:11px;color:var(--t3)}
+.chv b{font-size:18px;color:var(--t1);font-variant-numeric:tabular-nums}
+.chrs{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:16px}
+.chr h5{margin:0 0 6px;font-size:12.5px;font-weight:600;color:var(--t2)}
+.chrow{display:grid;grid-template-columns:18px minmax(60px,1fr) minmax(90px,1.4fr);gap:8px;align-items:center;width:100%;padding:5px 8px;border-radius:9px;text-align:left;font-size:13px;color:var(--t1);transition:background .15s}
+.chrow:hover{background:var(--s3)}
+.chrow .rk{font-family:var(--mono);font-size:11px;color:var(--t3);text-align:right}
+.chrow .kwbar .fl{background:var(--teal)}
+.chrow .kwbar b{min-width:34px;text-align:right;font-variant-numeric:tabular-nums}

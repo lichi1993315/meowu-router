@@ -548,6 +548,118 @@ def list_calls(db, q, limit=200):
     return out
 
 
+# A player's chat "session": one game launch (the client's X-Session-ID), cut again where the player went quiet for
+# longer than this. Calls without a session id are cut by the gap alone.
+SESSION_GAP = timedelta(minutes=int(os.getenv("THEATER_SESSION_GAP_MINUTES", "15")))
+SESSION_SPAN = timedelta(hours=12)  # how far around the listed calls to look for the rest of their sessions
+
+
+def _sessions_of(rows):
+    """Cut one player's chat calls (any order) into sessions: lists of rows, each in time order."""
+    by_key, out = {}, []
+    for r in sorted(rows, key=lambda r: r["at"]):
+        by_key.setdefault((r["user_id"], r["session_id"]), []).append(r)
+    for calls in by_key.values():
+        cur, last = [], None
+        for r in calls:
+            at = datetime.fromisoformat(r["at"])
+            if cur and at - last > SESSION_GAP:
+                out.append(cur)
+                cur = []
+            cur.append(r)
+            last = at
+        out.append(cur)
+    return sorted(out, key=lambda s: s[0]["at"])
+
+
+def _chat_rows(db, user_ids, lo, hi, cols):
+    """Every chat call of these players between lo and hi (ISO, UTC), filters ignored: sessions are cut on all of them."""
+    out = []
+    ids = list(user_ids)
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        out += db.execute(
+            f"SELECT {cols} FROM calls c LEFT JOIN labels l ON l.call_id = c.id"
+            f" LEFT JOIN user_names un ON un.user_id = c.user_id WHERE c.area = 'chat' AND c.at >= ? AND c.at <= ?"
+            f" AND c.user_id IN ({','.join('?' * len(part))})", [lo, hi] + part).fetchall()
+    return out
+
+
+_SESSION_COLS = ("c.id, c.at, c.user_id, c.session_id, c.speaker, c.kind, c.version, c.dev, c.error, c.cost_cny, c.flags,"
+                 " c.player_text, COALESCE(NULLIF(c.player_name, ''), un.name, '') player_name,"
+                 " COALESCE(l.verdict, '') verdict")
+
+def _iso(at):
+    return at.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def list_sessions(db, q, limit=20000):
+    """Player chats grouped player → session, newest first. Filters pick the calls; a session is listed when any of its
+    calls match, and the counts say how many matched and how many it has in all."""
+    where, args = _filters({**q, "area": "chat"})
+    hits = db.execute(
+        f"SELECT c.id, c.at, c.user_id FROM calls c LEFT JOIN labels l ON l.call_id = c.id"
+        f" LEFT JOIN user_names un ON un.user_id = c.user_id{where} ORDER BY c.at DESC LIMIT ?", args + [limit]).fetchall()
+    total = db.execute(f"SELECT COUNT(*), COALESCE(SUM(c.cost_cny),0) FROM calls c LEFT JOIN labels l ON l.call_id = c.id"
+                       f" LEFT JOIN user_names un ON un.user_id = c.user_id{where}", args).fetchone()
+    out = {"players": [], "total": total[0], "cost_cny": total[1], "listed": len(hits),
+           "gap_minutes": int(SESSION_GAP.total_seconds() // 60)}
+    if not hits:
+        return out
+    matched = {r["id"] for r in hits}
+    lo = _iso(datetime.fromisoformat(min(r["at"] for r in hits)) - SESSION_SPAN)
+    hi = _iso(datetime.fromisoformat(max(r["at"] for r in hits)) + SESSION_SPAN)
+    rows = _chat_rows(db, {r["user_id"] for r in hits}, lo, hi, _SESSION_COLS)
+    per_user = {}
+    for r in rows:
+        per_user.setdefault(r["user_id"], []).append(r)
+    for uid, calls in per_user.items():
+        sessions = []
+        for s in _sessions_of(calls):
+            mine = [r for r in s if r["id"] in matched]
+            if not mine:
+                continue
+            flags = [json.loads(r["flags"] or "[]") for r in mine]
+            speakers = []
+            for r in s:
+                if r["speaker"] and r["speaker"] not in speakers:
+                    speakers.append(r["speaker"])
+            said = [r["player_text"] for r in s if r["player_text"]]
+            sessions.append({
+                "id": s[0]["id"], "start": s[0]["at"], "end": s[-1]["at"], "calls": len(s), "n": len(mine),
+                "ids": [r["id"] for r in mine], "verdicts": [r["verdict"] for r in mine],
+                "todo": sum(1 for r in mine if not r["verdict"]), "good": sum(1 for r in mine if r["verdict"] == "good"),
+                "bad": sum(1 for r in mine if r["verdict"] == "bad"), "hurt": sum(1 for f in flags if f),
+                "errors": sum(1 for r in mine if r["error"]), "dev": any(r["dev"] for r in s),
+                "cost_cny": sum(r["cost_cny"] or 0 for r in mine), "speakers": speakers,
+                "first": said[0] if said else "", "last": said[-1] if len(said) > 1 else "",
+                "turns": len(said)})
+        if not sessions:
+            continue
+        sessions.sort(key=lambda x: x["end"], reverse=True)
+        name = next((r["player_name"] for r in sorted(calls, key=lambda r: r["at"], reverse=True) if r["player_name"]), "")
+        out["players"].append({
+            "user_id": uid, "player_name": name, "last": sessions[0]["end"], "sessions": sessions,
+            **{k: sum(s[k] for s in sessions) for k in ("n", "todo", "good", "bad", "hurt", "errors", "cost_cny")}})
+    out["players"].sort(key=lambda p: p["last"], reverse=True)
+    return out
+
+
+def session_of(db, call):
+    """The session around one chat call: its calls in time order (light rows, all speakers)."""
+    at = datetime.fromisoformat(call["at"])
+    cols = (_SESSION_COLS + ", c.reply_text")
+    rows = db.execute(
+        f"SELECT {cols} FROM calls c LEFT JOIN labels l ON l.call_id = c.id"
+        f" LEFT JOIN user_names un ON un.user_id = c.user_id WHERE c.area = 'chat' AND c.user_id = ?"
+        f" AND c.session_id = ? AND c.at >= ? AND c.at <= ?",
+        (call["user_id"], call["session_id"], _iso(at - SESSION_SPAN), _iso(at + SESSION_SPAN))).fetchall()
+    for s in _sessions_of(rows):
+        if any(r["id"] == call["id"] for r in s):
+            return s
+    return []
+
+
 def facets(db, area=None):
     cond, args = ("WHERE area = ?", [area]) if area else ("", [])
     pick = lambda col: [r[0] for r in db.execute(
@@ -600,14 +712,12 @@ def get_call(db, ident):
         "SELECT id, at, kind, version, error FROM calls WHERE user_id = ? AND id != ? AND area = 'chat'"
         " AND player_text != '' AND player_text = ? AND ABS(julianday(at) - julianday(?)) < 2.0/1440 ORDER BY at",
         (call["user_id"], ident, call["player_text"], call["at"]))] if call["player_text"] else []
-    # the conversation around it: this player's chats with the same speaker within half an hour either side
-    call["thread"] = [_row(r) for r in db.execute(
-        "SELECT c.id, c.at, c.kind, COALESCE(NULLIF(c.player_name, ''), un.name, '') player_name,"
-        " c.player_text, c.reply_text, c.flags, c.error, COALESCE(l.verdict, '') verdict"
-        " FROM calls c LEFT JOIN labels l ON l.call_id = c.id LEFT JOIN user_names un ON un.user_id = c.user_id"
-        " WHERE c.user_id = ? AND c.area = 'chat' AND c.speaker = ?"
-        " AND ABS(julianday(c.at) - julianday(?)) < 30.0/1440 ORDER BY c.at LIMIT 60",
-        (call["user_id"], call["speaker"], call["at"]))] if call["area"] == "chat" else []
+    # the conversation around it: the whole session (every cat and resident this player talked to), see `session_of`
+    rows = session_of(db, call) if call["area"] == "chat" else []
+    thread = [_row(r) for r in rows]
+    call["session"] = {"start": thread[0]["at"], "end": thread[-1]["at"], "calls": len(thread),
+                       "gap_minutes": int(SESSION_GAP.total_seconds() // 60)} if thread else None
+    call["thread"] = thread
     return call
 
 
@@ -698,4 +808,43 @@ def stats(db, days=7, area=None):
         " GROUP BY player_text ORDER BY n DESC LIMIT 20", scope_args)]
     return {"days": days, "area": area or "", "versions": out, "totals": {**dict(totals), **dict(labeled)},
             "tags": sorted(tag_counts.items(), key=lambda x: -x[1]), "errors": sorted(reasons.items(), key=lambda x: -x[1]),
-            "flags": sorted(flag_counts.items(), key=lambda x: -x[1]), "keywords": keywords, "player_texts": players}
+            "flags": sorted(flag_counts.items(), key=lambda x: -x[1]), "keywords": keywords, "player_texts": players,
+            "chatters": chatter_stats(db, since) if area in (None, "", "chat") else None}
+
+
+def _median(values):
+    v = sorted(values)
+    if not v:
+        return None
+    mid = len(v) // 2
+    return v[mid] if len(v) % 2 else (v[mid - 1] + v[mid]) / 2
+
+
+def chatter_stats(db, since, top=10):
+    """How much each player chats since `since`: calls, sessions (see `_sessions_of`) and calls per session; totals,
+    mean and median over players, and the top players by each. Release builds only: dev scripts would top every list."""
+    rows = db.execute(f"SELECT {_SESSION_COLS} FROM calls c LEFT JOIN labels l ON l.call_id = c.id"
+                      " LEFT JOIN user_names un ON un.user_id = c.user_id"
+                      " WHERE c.area = 'chat' AND c.at >= ? AND c.dev = 0", (since,)).fetchall()
+    per_user = {}
+    for r in rows:
+        per_user.setdefault(r["user_id"], []).append(r)
+    players = []
+    for uid, calls in per_user.items():
+        sessions = _sessions_of(calls)
+        name = next((r["player_name"] for r in sorted(calls, key=lambda r: r["at"], reverse=True) if r["player_name"]), "")
+        players.append({"user_id": uid, "player_name": name, "calls": len(calls), "sessions": len(sessions),
+                        "per_session": round(len(calls) / len(sessions), 2), "last": max(r["at"] for r in calls)})
+    summary = {}
+    for key in ("calls", "sessions", "per_session"):
+        values = [p[key] for p in players]
+        mean = sum(values) / len(values) if values else None
+        summary[key] = {"mean": round(mean, 2) if mean is not None else None, "median": _median(values),
+                        "max": max(values) if values else None}
+    total_calls = sum(p["calls"] for p in players)
+    total_sessions = sum(p["sessions"] for p in players)
+    summary["calls"]["total"], summary["sessions"]["total"] = total_calls, total_sessions
+    summary["per_session"]["total"] = round(total_calls / total_sessions, 2) if total_sessions else None
+    rank = lambda key: sorted(players, key=lambda p: (p[key], p["calls"], p["last"]), reverse=True)[:top]
+    return {"players": len(players), "summary": summary, "gap_minutes": int(SESSION_GAP.total_seconds() // 60),
+            "top": {key: rank(key) for key in ("calls", "sessions", "per_session")}}

@@ -160,6 +160,9 @@
     f: { q: '', verdict: '', date: bjDate(), kind: '', version: '', client: '', user_id: '', dev: '', error: '', flag: '', keyword: '' },
     facets: null, tags: DEFAULT_TAGS, areaCounts: {},
     items: [], total: 0, cost: 0, counts: {}, listLoaded: false, listTok: 0,
+    // 玩家对话：玩家 → session 两级；openPl 是展开着的玩家，sesOf 由调用 id 找到所在 session
+    groups: [], openPl: new Set(), sesOf: {}, gapMin: 15,
+    psort: ['time', 'calls', 'sessions', 'len'].includes(localStorage.getItem('theater.chat.sort')) ? localStorage.getItem('theater.chat.sort') : 'time',
     fopen: localStorage.getItem('theater.filters.open') === '1',
     sel: null, call: null, model: null, callTok: 0, callLoading: false, callError: null,
     lab: { verdict: '', tags: [], note: '', starred: false },
@@ -405,7 +408,95 @@
   function renderCount() {
     const el = $('#count');
     if (!el) return;
-    el.innerHTML = S.listLoaded ? `<span><b>${num(S.total)}</b> 次调用 · 合计 <b>${yen(S.cost)}</b></span><span>按时间 ↓</span>` : '<span>读取中…</span>';
+    if (!S.listLoaded) { el.innerHTML = '<span>读取中…</span>'; return; }
+    if (S.area === 'chat') {
+      const ses = S.groups.reduce((a, p) => a + p.sessions.length, 0);
+      const allOpen = S.groups.length && S.groups.every((p) => S.openPl.has(p.user_id));
+      el.innerHTML = `<span data-tip="一次启动游戏算一段；中间停了 ${S.gapMin} 分钟以上再切开"><b>${num(S.groups.length)}</b> 位玩家 · <b>${num(ses)}</b> 段对话 ·<b>${num(S.total)}</b> 次调用 · <b>${yen(S.cost)}</b></span>${S.groups.length > 1 ? `<button class="linkbtn" data-plall="${allOpen ? '0' : '1'}">${allOpen ? '全部收起' : '全部展开'}</button>` : ''}
+        <div class="psort"><span class="lbl">排序</span>${PSORT.map(([k, t]) => `<button data-psort="${k}" class="${S.psort === k ? 'on' : ''}">${t}${S.psort === k && k !== 'time' ? ' ↓' : ''}</button>`).join('')}</div>`;
+      return;
+    }
+    el.innerHTML = `<span><b>${num(S.total)}</b> 次调用 · 合计 <b>${yen(S.cost)}</b></span><span>按时间 ↓</span>`;
+  }
+  /* 玩家对话：玩家一行，展开后是这位玩家的一段段对话（session） */
+  const bjHM = (iso) => { const p = bjParts(iso); return p ? `${p.h}:${p.mi}` : '—'; };
+  function spanText(s) {
+    const a = bjParts(s.start), b = bjParts(s.end);
+    if (!a || !b) return '—';
+    const mins = Math.round((Date.parse(s.end) - Date.parse(s.start)) / 60000);
+    const day = `${a.mo}-${a.d}`;
+    const range = s.start === s.end ? `${day} ${a.h}:${a.mi}` : `${day} ${a.h}:${a.mi}–${a.d !== b.d ? b.mo + '-' + b.d + ' ' : ''}${b.h}:${b.mi}`;
+    return `${range}<small>${s.start === s.end ? '一次' : mins < 1 ? '不到 1 分钟' : mins >= 60 ? (mins / 60).toFixed(1) + ' 小时' : mins + ' 分钟'}</small>`;
+  }
+  const countPills = (x) => `${x.todo ? `<span class="pill pending">待打标 ${x.todo}</span>` : ''}${x.bad ? `<span class="pill bad">差 ${x.bad}</span>` : ''}${!x.todo && !x.bad && x.good ? `<span class="pill good">好 ${x.good}</span>` : ''}`;
+  function sessionHTML(p, s) {
+    const on = S.sel && S.sesOf[S.sel] === s.id;
+    const said = s.first ? `<span class="q1">「${esc(s.first)}」</span>${s.last ? `<span class="dots">…</span><span class="q1">「${esc(s.last)}」</span>` : ''}` : '<span class="open">没有玩家原话</span>';
+    return `<article class="ses${on ? ' on' : ''}${s.hurt ? ' hurt' : ''}" data-ses="${esc(s.id)}" data-sesu="${esc(p.user_id)}">
+      <div class="t"><span class="tm">${spanText(s)}</span><span class="sp"></span>${s.errors ? '<span class="tagerr">出错</span>' : ''}${s.dev ? '<span class="tagdev">开发版</span>' : ''}${countPills(s)}</div>
+      <div class="spk">${s.speakers.slice(0, 4).map((n) => `<span class="sp1"><span class="av">${esc(avatarChar(n))}</span>${esc(n)}</span>`).join('')}${s.speakers.length > 4 ? `<span class="dim">等 ${s.speakers.length} 位</span>` : ''}</div>
+      <div class="said">${said}</div>
+      <div class="s"><span>${s.turns} 句玩家话 · ${s.n < s.calls ? `命中 ${s.n} / 共 ${s.calls}` : s.calls} 次调用</span>${s.hurt ? `<span class="hurtn">硬伤 ${s.hurt}</span>` : ''}<span class="sp"></span><b class="nowrap">${yen(s.cost_cny)}</b></div>
+    </article>`;
+  }
+  function playerHTML(p) {
+    const open = S.openPl.has(p.user_id);
+    const nm = p.player_name || '';
+    return `<div class="pl${open ? ' open' : ''}">
+      <div class="plh" data-pl="${esc(p.user_id)}">
+        <span class="av me">${esc(avatarChar(nm || '?'))}</span>
+        <span class="pln"><b class="ell">${esc(nm || '未知玩家')}</b><span class="mono dim">${esc(shortId(p.user_id))}</span></span>
+        <span class="sp"></span>
+        <span class="plc">${p.sessions.length} 段 · ${p.n} 次${S.psort === 'len' ? ` · 每段 ${fmt1(perSes(p))}` : ''}</span>
+        ${p.todo ? `<span class="pill pending">${p.todo}</span>` : p.bad ? `<span class="pill bad">差 ${p.bad}</span>` : ''}
+        ${S.f.user_id === p.user_id ? '' : `<button class="plonly" data-onlyuser="${esc(p.user_id)}" data-tip="只看这位玩家（所有日期）">只看</button>`}
+        <span class="chev">${ICON.chev}</span>
+      </div>
+      ${open ? `<div class="pls">${p.sessions.map((s) => sessionHTML(p, s)).join('')}</div>` : ''}
+    </div>`;
+  }
+  function chatListHTML() {
+    return S.groups.map(playerHTML).join('') +
+      (S.total > S.items.length ? `<div class="more">只汇总了最近 ${num(S.items.length)} 次调用（共 ${num(S.total)} 次），缩小筛选看更早的</div>` : '');
+  }
+  // 把两级分组摊平成 J / K 的浏览顺序：玩家从新到旧，session 从新到旧，session 里按时间
+  const PSORT = [['time', '最近'], ['calls', '次数'], ['sessions', '段数'], ['len', '每段长度']];
+  const perSes = (p) => p.n / Math.max(1, p.sessions.length);
+  function sortGroups() {
+    const by = { calls: (p) => p.n, sessions: (p) => p.sessions.length, len: perSes }[S.psort];
+    S.groups.sort((a, b) => (by ? by(b) - by(a) : 0) || (a.last < b.last ? 1 : a.last > b.last ? -1 : 0));
+  }
+  function setGroups(res) {
+    S.groups = res.players || [];
+    S.gapMin = res.gap_minutes || 15;
+    sortGroups();
+    buildItems();
+    if (S.f.user_id || S.groups.length === 1) S.groups.forEach((p) => S.openPl.add(p.user_id));
+  }
+  function buildItems() {
+    S.sesOf = {};
+    const items = [];
+    for (const p of S.groups) for (const s of p.sessions) s.ids.forEach((id, i) => {
+      S.sesOf[id] = s.id;
+      items.push({ id, area: 'chat', user_id: p.user_id, player_name: p.player_name, verdict: s.verdicts[i] || '', ses: s, pl: p });
+    });
+    S.items = items;
+  }
+  function setChatVerdict(id, v) {
+    const it = S.items.find((x) => x.id === id);
+    if (!it || it.verdict === v) return;
+    const bump = (o, key, d) => { if (key) o[key] = (o[key] || 0) + d; };
+    const keyOf = (x) => (x === 'good' ? 'good' : x === 'bad' ? 'bad' : 'todo');
+    for (const o of [it.ses, it.pl]) { bump(o, keyOf(it.verdict), -1); bump(o, keyOf(v), 1); }
+    it.ses.verdicts[it.ses.ids.indexOf(id)] = v;
+    it.verdict = v;
+    renderList();
+  }
+  function selectSession(sid) {
+    const it = S.items.filter((x) => x.ses.id === sid);
+    if (!it.length) return;
+    if (it.some((x) => x.id === S.sel)) return;
+    select((it.find((x) => !x.verdict) || it[0]).id, { scroll: false });
   }
   const pillHTML = (v) => `<span class="pill ${v || 'pending'}">${v === 'good' ? '好' : v === 'bad' ? '差' : '待打标'}</span>`;
   const flagChips = (flags, cls = '') => (flags || []).map((f) => `<span class="flagc ${cls}" data-flag="${esc(f)}">${esc(FLAG_NAME[f] || f)}</span>`).join('');
@@ -483,6 +574,7 @@
       return;
     }
     const top = el.scrollTop;
+    if (S.area === 'chat') { el.innerHTML = chatListHTML(); el.scrollTop = top; return; }
     el.innerHTML = S.items.map((it) => cardHTML(it, fresh && fresh.has(it.id))).join('') +
       (S.total > S.items.length ? `<div class="more">只列出最近 ${S.items.length} 条（共 ${num(S.total)} 条），缩小筛选看更早的</div>` : '');
     el.scrollTop = top;
@@ -495,12 +587,13 @@
       const q = listQuery();
       q.set('limit', '200');
       const area = S.area;
-      const [res, all, todo, good, bad, hurt] = await Promise.all([api('list?' + q), countOf(''), countOf('todo'), countOf('good'), countOf('bad'),
+      const [res, all, todo, good, bad, hurt] = await Promise.all([api((area === 'chat' ? 'sessions?' : 'list?') + q), countOf(''), countOf('todo'), countOf('good'), countOf('bad'),
         area === 'chat' ? countOf(S.f.verdict, { flag: 'any' }) : Promise.resolve(null)]);
       if (tok !== S.listTok || area !== S.area) return;
       const before = new Set(S.items.map((i) => i.id));
-      const fresh = quiet && S.listLoaded ? new Set(res.items.filter((i) => !before.has(i.id)).map((i) => i.id)) : null;
-      S.items = res.items; S.total = res.total; S.cost = res.cost_cny; S.listLoaded = true;
+      if (area === 'chat') setGroups(res); else S.items = res.items;
+      const fresh = quiet && S.listLoaded ? new Set(S.items.filter((i) => !before.has(i.id)).map((i) => i.id)) : null;
+      S.total = res.total; S.cost = res.cost_cny; S.listLoaded = true;
       S.counts = { all, todo, good, bad, hurt };
       S.syncedAt = new Date().toISOString();
       renderSync(); renderCounts(); renderList(fresh);
@@ -1077,13 +1170,16 @@
   // 同一句玩家话的快速回复与接着的动作并成一轮
   function roundsOf(c) {
     const th = (Array.isArray(c.thread) ? c.thread : []).slice();
-    if (!th.some((x) => x.id === c.id)) th.push({ id: c.id, at: c.at, kind: c.kind, player_name: c.player_name, player_text: c.player_text, reply_text: c.reply_text, flags: c.flags });
+    if (!th.some((x) => x.id === c.id)) th.push({ id: c.id, at: c.at, kind: c.kind, speaker: c.speaker, player_name: c.player_name, player_text: c.player_text, reply_text: c.reply_text, flags: c.flags });
     th.sort(byAt);
     const rounds = [];
     for (const x of th) {
       const last = rounds[rounds.length - 1];
-      if (last && x.player_text && last.player_text === x.player_text && Math.abs(Date.parse(x.at) - Date.parse(last.at)) < 120e3 && !last.calls.some((y) => y.kind === x.kind)) last.calls.push(x);
-      else rounds.push({ at: x.at, player_text: x.player_text, player_name: x.player_name, calls: [x] });
+      // 同一句话：同一位说话对象的快速回复 + 接着的动作
+      const same = last && x.player_text && last.player_text === x.player_text && Math.abs(Date.parse(x.at) - Date.parse(last.at)) < 120e3
+        && !last.calls.some((y) => y.kind === x.kind) && last.speaker === (x.speaker || '');
+      if (same) last.calls.push(x);
+      else rounds.push({ at: x.at, player_text: x.player_text, player_name: x.player_name, speaker: x.speaker || '', calls: [x] });
     }
     return rounds;
   }
@@ -1108,8 +1204,17 @@
   }
   function convoSection(c, m) {
     const rounds = roundsOf(c);
-    const sub = rounds.length > 1 ? `前后 30 分钟 · ${rounds.length} 轮` : '前后 30 分钟只有这一轮';
-    return secTitle('对话串', sub, rounds.length > 1 ? '点别的一轮就跳到那条调用' : '') + `<div class="convo">${rounds.map((r) => roundHTML(c, m, r)).join('')}</div>`;
+    const se = c.session;
+    const who = [...new Set(rounds.map((r) => r.speaker).filter(Boolean))];
+    const span = se ? `${bjHM(se.start)}–${bjHM(se.end)}` : '';
+    const sub = rounds.length > 1 ? `这一段 ${span} · ${rounds.length} 轮${who.length > 1 ? ' · 和 ' + who.join('、') : ''}` : '这一段只有这一轮';
+    let prev = '';
+    const body = rounds.map((r) => {
+      const sw = who.length > 1 && r.speaker && r.speaker !== prev ? `<div class="spkchg"><span class="av">${esc(avatarChar(r.speaker))}</span>转向 <b>${esc(r.speaker)}</b></div>` : '';
+      if (r.speaker) prev = r.speaker;
+      return sw + roundHTML(c, m, r);
+    }).join('');
+    return secTitle('对话串', sub, rounds.length > 1 ? '点别的一轮就跳到那条调用' : '') + `<div class="convo">${body}</div>`;
   }
   const replyParas = (t) => String(t || '').split(/\n+/).filter(Boolean).map((x) => `<p>${esc(x)}</p>`).join('') || '<p class="dim">（没有回复）</p>';
   function roundHTML(c, m, r) {
@@ -1119,7 +1224,7 @@
     const player = r.player_text
       ? `<div class="brow me"${go}><div class="bub me"><div class="bn">${esc(pname)}</div><p>${esc(r.player_text)}</p></div><span class="av me">${esc(avatarChar(pname))}</span></div>`
       : `<div class="sysnote"${go}>${r.calls[0].kind === 'resident' ? (r.player_name ? `向 ${esc(r.player_name)} 主动开口` : '居民主动开口') : '没有玩家原话'}</div>`;
-    const calls = r.calls.slice().sort(byAt).map((x) => (x.id === c.id ? focusHTML(c, m) : `<div class="brow them" data-goto="${esc(x.id)}"><span class="av">${esc(speakerChar(c))}</span>
+    const calls = r.calls.slice().sort(byAt).map((x) => (x.id === c.id ? focusHTML(c, m) : `<div class="brow them" data-goto="${esc(x.id)}"><span class="av">${esc(speakerChar(x.speaker ? x : c))}</span>
         <div class="bub them${(x.flags || []).length ? ' hurt' : ''}"><div class="bn"><span class="kd" style="--kc:${kindCol(x.kind)}"><i></i>${esc(kindName(x.kind))}</span>${flagChips(x.flags)}</div>${replyParas(x.reply_text)}</div></div>`)).join('');
     return `<div class="round${cur ? ' cur' : ''}"><div class="rtime">${bjTime(r.at)}${cur ? '<b>正在看</b>' : ''}</div>${player}${calls}${cur ? quickHTML(c) : ''}</div>`;
   }
@@ -1327,6 +1432,11 @@
     mid.innerHTML = midHTML(S.call, S.model, fresh);
     right.innerHTML = rightHTML(S.call, S.model, fresh);
     if (fresh) { mid.scrollTop = 0; right.scrollTop = 0; }
+    // 长对话里正在看的那一轮可能在很下面：滚到它
+    if (fresh && S.call.area === 'chat') {
+      const cur = $('#mid .round.cur');
+      if (cur && cur.offsetTop > mid.clientHeight * 0.6) mid.scrollTop = cur.offsetTop - 120;
+    }
   }
   function rerenderMid() {
     const mid = $('#mid');
@@ -1357,6 +1467,12 @@
     if (noteTimer) saveLabel();
     S.sel = id; S.selLine = null; S.ldraft = null; S.callError = null;
     writeUrl();
+    if (S.area === 'chat') {
+      const it = S.items.find((x) => x.id === id);
+      if (it && !S.openPl.has(it.user_id)) { S.openPl.add(it.user_id); renderList(); renderCount(); }
+      $$('.ses').forEach((c) => c.classList.toggle('on', !!S.sesOf[id] && c.dataset.ses === S.sesOf[id]));
+      if (opts.scroll !== false) { const card = $(`.ses[data-ses="${S.sesOf[id]}"]`); if (card) card.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+    }
     $$('.card').forEach((c) => c.classList.toggle('on', c.dataset.id === id));
     if (opts.scroll !== false) { const card = $(`.card[data-id="${id}"]`); if (card) card.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
     const tok = ++S.callTok;
@@ -1432,6 +1548,7 @@
     }
   }
   function updateItemVerdict(id, v) {
+    if (S.area === 'chat') return setChatVerdict(id, v);
     const it = S.items.find((x) => x.id === id);
     if (!it || it.verdict === v) return;
     it.verdict = v;
@@ -1622,7 +1739,7 @@
     let panels;
     if (area === 'chat') {
       const said = (st.player_texts || []).map((x) => [x.player_text, x.n, ` data-statq="${esc(x.player_text)}"`]);
-      panels = `<div class="two"><div class="panel"><h4>玩家最常说的话<small>点一句去搜它 · 不含「接着的动作」重复计数</small></h4>${statBars(said, '这段时间还没有玩家说过话。', 'pt')}</div>
+      panels = chatterHTML(st.chatters, span) + `<div class="two"><div class="panel"><h4>玩家最常说的话<small>点一句去搜它 · 不含「接着的动作」重复计数</small></h4>${statBars(said, '这段时间还没有玩家说过话。', 'pt')}</div>
         <div class="panel"><h4>硬伤分布<small>${(st.flags || []).reduce((a, x) => a + x[1], 0)} 次</small></h4>${statBars(st.flags, '这段时间规则没抓到硬伤。')}
           <h4 class="h2">问题标签<small>${tagTotal} 次</small></h4>${statBars(st.tags, '还没有打过问题标签。')}</div></div>`;
     } else {
@@ -1641,6 +1758,33 @@
       ${panels}</div>`;
   }
 
+
+  // 玩家聊了多少：次数 / 段数 / 每段几次的合计、平均、中位数，和各项前几名
+  const CHAT_METRICS = [
+    { key: 'calls', name: '聊天次数', unit: '次', tip: '一位玩家的调用次数' },
+    { key: 'sessions', name: '对话段数', unit: '段', tip: '一次启动游戏算一段，停了 15 分钟以上再切开' },
+    { key: 'per_session', name: '每段长度', unit: '次 / 段', tip: '聊天次数 ÷ 对话段数' },
+  ];
+  const fmt1 = (v) => (v == null ? '—' : Number.isInteger(v) ? num(v) : Number(v).toFixed(1));
+  function chatterHTML(ch, span) {
+    if (!ch) return '';
+    if (!ch.players) return `<div class="panel chp"><h4>玩家聊了多少</h4><div class="empty-hint">${esc(span)}没有正式版玩家聊过天。</div></div>`;
+    const sum = ch.summary || {};
+    const cards = CHAT_METRICS.map((m) => {
+      const s = sum[m.key] || {};
+      return `<div class="chm"><label data-tip="${esc(m.tip.replace('15', ch.gap_minutes || 15))}">${m.name}</label>
+        <div class="chv"><div><small>${m.key === 'per_session' ? '整体' : '合计'}</small><b>${fmt1(s.total)}</b></div><div><small>平均</small><b>${fmt1(s.mean)}</b></div><div><small>中位数</small><b>${fmt1(s.median)}</b></div><div><small>最多</small><b>${fmt1(s.max)}</b></div></div></div>`;
+    }).join('');
+    const ranks = CHAT_METRICS.map((m) => {
+      const list = (ch.top || {})[m.key] || [];
+      const mx = Math.max(1, ...list.map((p) => p[m.key]));
+      return `<div class="chr"><h5>${m.name}前 ${list.length} 名</h5>${list.map((p, i) => `<button class="chrow" data-statuser="${esc(p.user_id)}" data-tip="${esc((p.player_name || '未知玩家') + ' · ' + p.calls + ' 次 · ' + p.sessions + ' 段 · 每段 ' + p.per_session + ' 次')}">
+        <span class="rk">${i + 1}</span><span class="nm ell">${esc(p.player_name || shortId(p.user_id))}</span>
+        <span class="kwbar"><span class="tr"><span class="fl" style="width:${(p[m.key] / mx) * 100}%"></span></span><b>${fmt1(p[m.key])}</b></span></button>`).join('')}</div>`;
+    }).join('');
+    return `<div class="panel chp"><h4>玩家聊了多少<small>${num(ch.players)} 位玩家 · 只算正式版 · 点一位玩家看对话</small></h4>
+      <div class="chms">${cards}</div><div class="chrs">${ranks}</div></div>`;
+  }
 
   /* ═════════════ 成本总览 ═════════════ */
   const GROUP_COL = { chat: '#7ecbc6', theater: '#b7a6ea', auto: '#8fd3ea', memory: '#9fd6a6', diary: '#e8c89a', gen: '#f2a0b6', other: '#877b65' };
@@ -1805,7 +1949,7 @@
 
   /* ═════════════ 事件 ═════════════ */
   let qTimer = null;
-  const SEL = '[data-ftoggle],[data-tab],[data-refresh],[data-fv],[data-fd],[data-ferr],[data-dshift],[data-dall],[data-fclear],[data-clearuser],.card[data-id],[data-goto],[data-copy],[data-copylink],[data-onlyuser],[data-sec],[data-secall],[data-om],[data-params],.ln,[data-v],[data-tag],[data-ltag],[data-lsave],[data-lclose],[data-ldel],[data-jump],[data-days],[data-statver],button[data-area],[data-fflag],[data-fkw],[data-clearkw],[data-statkw],[data-statq],[data-cdays],[data-cdev],[data-crange],[data-cdshift],[data-cuser],[data-ckind]';
+  const SEL = '[data-ftoggle],[data-pl],[data-plall],[data-ses],[data-psort],[data-statuser],[data-tab],[data-refresh],[data-fv],[data-fd],[data-ferr],[data-dshift],[data-dall],[data-fclear],[data-clearuser],.card[data-id],[data-goto],[data-copy],[data-copylink],[data-onlyuser],[data-sec],[data-secall],[data-om],[data-params],.ln,[data-v],[data-tag],[data-ltag],[data-lsave],[data-lclose],[data-ldel],[data-jump],[data-days],[data-statver],button[data-area],[data-fflag],[data-fkw],[data-clearkw],[data-statkw],[data-statq],[data-cdays],[data-cdev],[data-crange],[data-cdshift],[data-cuser],[data-ckind]';
   function setArea(area) {
     if (S.tab === 'cost' && AREA_IDS.includes(area)) { S.tab = 'calls'; if (area === S.area) { writeUrl(); renderView(); loadList(false); return; } }
     if (area === S.area || !AREA_IDS.includes(area)) return;
@@ -1830,6 +1974,16 @@
       renderFilters();
       return;
     }
+    if (d.pl) { if (S.openPl.has(d.pl)) S.openPl.delete(d.pl); else S.openPl.add(d.pl); renderList(); renderCount(); return; }
+    if (d.plall != null) { if (d.plall === '1') S.groups.forEach((p) => S.openPl.add(p.user_id)); else S.openPl.clear(); renderList(); renderCount(); return; }
+    if (d.ses) return selectSession(d.ses);
+    if (d.psort) {
+      if (S.psort === d.psort) return;
+      S.psort = d.psort; localStorage.setItem('theater.chat.sort', d.psort);
+      sortGroups(); buildItems(); renderCount(); renderList();
+      const l = $('#list'); if (l) l.scrollTop = 0;
+      return;
+    }
     if (d.fflag != null) return setFilter('flag', S.f.flag === d.fflag && d.fflag ? '' : d.fflag);
     if (d.fkw) {
       if (S.f.keyword === d.fkw) { refuse(T); toast('已经只看这个话题了'); return; }
@@ -1838,6 +1992,13 @@
       return;
     }
     if (d.clearkw != null) { const el = T.closest('.fuser'); popOut(el, () => setFilter('keyword', '')); return; }
+    if (d.statuser) {
+      for (const k of FILTER_KEYS) S.f[k] = '';
+      S.f.date = ''; S.f.user_id = d.statuser;
+      S.sel = null; S.call = null; S.model = null;
+      S.tab = 'calls'; writeUrl(); renderView(); loadList();
+      return;
+    }
     if (d.statkw || d.statq) {
       for (const k of FILTER_KEYS) S.f[k] = '';
       S.f.date = '';

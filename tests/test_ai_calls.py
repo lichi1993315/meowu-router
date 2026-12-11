@@ -176,3 +176,59 @@ def test_older_database_gains_the_new_columns(tmp_path):
         row = theater_store.list_calls(db, {})["items"][0]
         assert row["area"] == "theater" and row["flags"] == [] and row["words"] == []
         assert theater_store.get_call(db, "a")["request"] == {"messages": []}  # uncompressed legacy rows still read
+
+
+def test_chats_group_into_sessions_by_launch_and_quiet_gap(tmp_path):
+    out = tmp_path / "output"
+    launch_a = {**HEADERS, "x-session-id": "launch-a"}
+    launch_b = {**HEADERS, "x-session-id": "launch-b"}
+    # launch A: two words a minute apart, then 40 minutes of quiet, then one more → two sessions
+    write_call(out, "u-1", "20261201_100000_000-a.jsonl", fast("你好"), text_answer("你好呀"), headers=launch_a,
+               stamp="2026-12-01T10:00:00.000000")
+    write_call(out, "u-1", "20261201_100100_000-b.jsonl", fast("吃了吗"), text_answer("吃了"), headers=launch_a,
+               stamp="2026-12-01T10:01:00.000000")
+    write_call(out, "u-1", "20261201_104100_000-c.jsonl", fast("我回来了"), text_answer("欢迎"), headers=launch_a,
+               stamp="2026-12-01T10:41:00.000000")
+    # launch B starts a minute later but is its own session
+    write_call(out, "u-1", "20261201_104200_000-d.jsonl", fast("再见"), text_answer("拜拜"), headers=launch_b,
+               stamp="2026-12-01T10:42:00.000000")
+    write_call(out, "u-2", "20261201_100500_000-e.jsonl", fast("喵", name="阿花"), text_answer("喵"), headers=launch_a,
+               stamp="2026-12-01T10:05:00.000000")
+    with closing(theater_store.connect(str(tmp_path / "t.db"))) as db:
+        assert theater_store.ingest(db, out) == 5
+        res = theater_store.list_sessions(db, {})
+        assert res["total"] == 5 and [p["user_id"] for p in res["players"]] == ["u-1", "u-2"]
+        u1 = res["players"][0]
+        assert [s["first"] for s in u1["sessions"]] == ["再见", "我回来了", "你好"]  # newest first
+        assert [s["calls"] for s in u1["sessions"]] == [1, 1, 2] and u1["n"] == 4 and u1["todo"] == 4
+        first = u1["sessions"][2]
+        assert first["last"] == "吃了吗" and first["turns"] == 2 and first["speakers"] == ["小花"]
+        # the thread of a call is its whole session
+        call = theater_store.get_call(db, first["ids"][1])
+        assert [t["player_text"] for t in call["thread"]] == ["你好", "吃了吗"] and call["session"]["calls"] == 2
+        # filters pick calls but the session keeps its full size
+        theater_store.save_label(db, first["ids"][0], "jesse", "good")
+        todo = theater_store.list_sessions(db, {"verdict": "todo", "user_id": "u-1"})
+        hit = [s for s in todo["players"][0]["sessions"] if s["first"] == "你好"][0]
+        assert hit["n"] == 1 and hit["calls"] == 2 and hit["ids"] == [first["ids"][1]]
+
+
+def test_chatter_stats_count_players_sessions_and_rank(tmp_path):
+    out = tmp_path / "output"
+    launch = {**HEADERS, "x-session-id": "launch-a"}
+    dev = {**launch, "x-is-development-build": "true"}
+    for i, minute in enumerate((0, 1, 2, 40)):  # u-1: 4 calls, two sessions
+        write_call(out, "u-1", f"20261201_10{minute:02d}00_000-{i}.jsonl", fast(f"话{i}"), text_answer("嗯"),
+                   headers=launch, stamp=f"2026-12-01T10:{minute:02d}:00.000000")
+    write_call(out, "u-2", "20261201_100000_000-x.jsonl", fast("喵", name="阿花"), text_answer("喵"), headers=launch,
+               stamp="2026-12-01T10:00:00.000000")
+    write_call(out, "u-3", "20261201_100000_000-y.jsonl", fast("测试"), text_answer("嗯"), headers=dev,
+               stamp="2026-12-01T10:00:00.000000")
+    with closing(theater_store.connect(str(tmp_path / "t.db"))) as db:
+        theater_store.ingest(db, out)
+        ch = theater_store.chatter_stats(db, "2026-01-01T00:00:00+00:00")
+        assert ch["players"] == 2  # the dev build is left out
+        assert ch["summary"]["calls"] == {"mean": 2.5, "median": 2.5, "max": 4, "total": 5}
+        assert ch["summary"]["sessions"]["total"] == 3 and ch["summary"]["per_session"]["total"] == round(5 / 3, 2)
+        assert [p["user_id"] for p in ch["top"]["calls"]] == ["u-1", "u-2"]
+        assert ch["top"]["per_session"][0]["per_session"] == 2.0

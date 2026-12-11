@@ -140,6 +140,8 @@ def dispatch(handler, parsed, method):
     with closing(theater_store.connect()) as db:
         if path == ROOT + "/api/list":
             return _json(handler, 200, theater_store.list_calls(db, query, min(500, int(query.get("limit") or 200))))
+        if path == ROOT + "/api/sessions":
+            return _json(handler, 200, theater_store.list_sessions(db, query))
         if path == ROOT + "/api/facets":
             return _json(handler, 200, theater_store.facets(db, query.get("area") or None))
         if path == ROOT + "/api/stats":
