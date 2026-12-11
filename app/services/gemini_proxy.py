@@ -17,6 +17,7 @@ from app.core.config import (
     GEMINI_SDK_URL,
     SKYWALK_GEMINI_API_KEY,
     SKYWALK_GEMINI_BASE_URL,
+    SKYWALK_GEMINI_TIMEOUT_SECONDS,
 )
 from app.core.logging import log
 from app.services import sessions
@@ -932,32 +933,52 @@ async def handle_chat_completions(
             _require_server_credentials(provider, upstream_api_key)
 
         upstream_api_base = _extract_api_base(request_json)
-        if not use_client_model:
-            upstream_api_key, upstream_api_base = _server_text_upstream(
-                provider, upstream_api_key, upstream_api_base
-            )
-        transport_model, transport_provider, upstream_api_base = (
-            _resolve_litellm_transport(
+        api_version = _extract_api_version(request_json)
+
+        def _kwargs_for(api_key: str | None, api_base: str | None) -> dict[str, Any]:
+            transport_model, transport_provider, transport_base = _resolve_litellm_transport(
                 litellm_model,
                 provider,
-                upstream_api_base,
+                api_base,
             )
-        )
+            return _build_litellm_kwargs(
+                request_json,
+                litellm_model=transport_model,
+                provider=transport_provider,
+                api_key=api_key,
+                api_base=transport_base,
+                api_version=api_version,
+            )
 
-        litellm_kwargs = _build_litellm_kwargs(
-            request_json,
-            litellm_model=transport_model,
-            provider=transport_provider,
-            api_key=upstream_api_key,
-            api_base=upstream_api_base,
-            api_version=_extract_api_version(request_json),
+        relay_key, relay_base = (
+            _server_text_upstream(provider, upstream_api_key, upstream_api_base)
+            if not use_client_model
+            else (upstream_api_key, upstream_api_base)
         )
+        response_json = None
+        if relay_base != upstream_api_base:
+            # Skywalk first; any error or a slow answer falls back to Vertex.
+            relay_kwargs = _kwargs_for(relay_key, relay_base)
+            relay_kwargs["timeout"] = SKYWALK_GEMINI_TIMEOUT_SECONDS
+            try:
+                response_json = await asyncio.wait_for(
+                    _call_litellm_chat_completion(relay_kwargs),
+                    timeout=SKYWALK_GEMINI_TIMEOUT_SECONDS + 0.5,
+                )
+                response_status = 200
+            except Exception as exc:
+                reason = "timeout" if isinstance(exc, asyncio.TimeoutError) else type(exc).__name__
+                detail = _redact_secret_text(str(exc), relay_key)[:300]
+                log(f"Skywalk text call failed ({reason}: {detail}); falling back to Vertex")
+                response_json = None
 
-        try:
-            response_json = await _call_litellm_chat_completion(litellm_kwargs)
-            response_status = 200
-        except Exception as exc:
-            response_json, response_status = _litellm_error_payload(exc, upstream_api_key)
+        if response_json is None:
+            litellm_kwargs = _kwargs_for(upstream_api_key, upstream_api_base)
+            try:
+                response_json = await _call_litellm_chat_completion(litellm_kwargs)
+                response_status = 200
+            except Exception as exc:
+                response_json, response_status = _litellm_error_payload(exc, upstream_api_key)
 
         duration_ms = (datetime.now() - start_time).total_seconds() * 1000
 

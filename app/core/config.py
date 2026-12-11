@@ -37,6 +37,8 @@ SKYWALK_GEMINI_BASE_URL = (
     if _skywalk_base_url.endswith("/v1beta")
     else f"{_skywalk_base_url}/v1beta"
 )
+# A Skywalk call that errors or exceeds this many seconds is retried on Vertex.
+SKYWALK_GEMINI_TIMEOUT_SECONDS = float(os.getenv("SKYWALK_GEMINI_TIMEOUT_SECONDS", "5"))
 
 PORT = int(os.getenv("PORT", "8000"))
 DB_PATH = os.getenv("DB_PATH", "/app/data/conversations.db")

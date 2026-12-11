@@ -1,3 +1,4 @@
+import json
 from app.services import gemini_proxy
 from app.services.gemini_proxy import _build_litellm_kwargs
 
@@ -92,3 +93,71 @@ def test_server_text_stays_on_vertex_without_skywalk_key(monkeypatch) -> None:
         "vertex-key",
         None,
     )
+
+
+def _chat_request(body: dict):
+    from starlette.requests import Request
+
+    raw = json.dumps(body).encode()
+
+    async def receive():
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    return Request({"type": "http", "method": "POST", "path": "/chat/completions",
+                    "headers": [], "query_string": b""}, receive)
+
+
+def _run_chat_with_upstreams(monkeypatch, relay_behavior):
+    import asyncio as _asyncio
+
+    monkeypatch.setattr(gemini_proxy, "GEMINI_API_KEY", "vertex-key")
+    monkeypatch.setattr(gemini_proxy, "GEMINI_SDK_URL", "https://vertex.test")
+    monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_API_KEY", "skywalk-key")
+    monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_BASE_URL", "https://relay.test/v1beta")
+    monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(gemini_proxy, "DEFAULT_LLM_PROVIDER", "vertex_ai")  # as in production
+    monkeypatch.setattr(gemini_proxy.sessions, "build_log_filepath", lambda *_a, **_k: ("x", "t"))
+
+    async def _noop(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(gemini_proxy.sessions, "save_request_to_file", _noop)
+    monkeypatch.setattr(gemini_proxy.sessions, "save_response_to_file", _noop)
+    calls = []
+
+    async def fake_call(kwargs):
+        calls.append(kwargs["api_base"])
+        if kwargs["api_base"] == "https://relay.test/v1beta":
+            return await relay_behavior()
+        return {"choices": [{"message": {"content": "vertex"}}]}
+
+    monkeypatch.setattr(gemini_proxy, "_call_litellm_chat_completion", fake_call)
+    resp = _asyncio.run(gemini_proxy.handle_chat_completions(
+        _chat_request({"model": "gemini-3.5-flash-lite", "messages": [{"role": "user", "content": "hi"}]}),
+        None, set(),
+    ))
+    return calls, json.loads(resp.body)
+
+
+def test_skywalk_answer_is_used_without_touching_vertex(monkeypatch) -> None:
+    async def ok():
+        return {"choices": [{"message": {"content": "skywalk"}}]}
+
+    calls, body = _run_chat_with_upstreams(monkeypatch, ok)
+    assert calls == ["https://relay.test/v1beta"]
+    assert body["choices"][0]["message"]["content"] == "skywalk"
+
+
+def test_skywalk_error_or_timeout_falls_back_to_vertex(monkeypatch) -> None:
+    import asyncio as _asyncio
+
+    async def boom():
+        raise RuntimeError("503 model_not_found")
+
+    async def slow():
+        await _asyncio.sleep(5)
+
+    for behavior in (boom, slow):
+        calls, body = _run_chat_with_upstreams(monkeypatch, behavior)
+        assert calls == ["https://relay.test/v1beta", "https://vertex.test"]
+        assert body["choices"][0]["message"]["content"] == "vertex"
