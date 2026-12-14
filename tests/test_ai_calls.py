@@ -280,3 +280,27 @@ def test_one_chat_bar_message_answered_by_two_cats_counts_once():
     marks = theater_store.chat_marks(rows)
     assert [marks[k].get("echo", False) for k in "abc"] == [False, True, False]
     assert {m["source"] for m in marks.values()} == {"preset"}
+
+
+def test_thread_replies_carry_their_details_and_what_the_player_did_next(tmp_path):
+    quick = ["这就去钓鱼", "你先当鱼饵"]
+    calls = [("a", 0, "resident", "", {"line": "你来啦", "quickReplies": quick, "mood": "happy", "topic": "钓鱼"}),
+             ("b", 1, "resident", "你先当鱼饵", {"line": "想得美", "quickReplies": quick, "mood": "angry", "bond": "small",
+                                              "bondWhy": "欢喜冤家"}),
+             ("c", 2, "resident", "绝了！", {"line": "哼", "quickReplies": quick}),
+             ("d", 3, "resident", "今天好热", {"line": "是啊"})]
+    with closing(theater_store.connect(str(tmp_path / "t.db"))) as db:
+        for ident, minute, kind, said, args in calls:
+            db.execute("INSERT INTO calls (id, path, at, user_id, kind, area, session_id, speaker, player_name, player_text,"
+                       " reply_text, version, prompt_key, model, client, platform, dev, request_id, title, snippet, finish,"
+                       " error, request, response, output, duration_ms) VALUES (?, ?, ?, 'u-1', ?, 'chat', 's', '塞班', '晓月', ?,"
+                       " ?, ?, '', '', '', '', 0, '', '', '', '', '', '', ?, ?, ?)",
+                       (f"{ident:0>16}", ident, f"2026-12-01T10:{minute:02d}:00+00:00", kind, said, args["line"],
+                        "v2:reply" if said else "v2:open", theater_store._pack(tools_answer(("resident_chat", args))),
+                        json.dumps(args, ensure_ascii=False), 1200 + minute))
+        db.commit()
+        th = {t["id"][-1]: t for t in theater_store.get_call(db, f"{'b':0>16}")["thread"]}
+    assert th["a"]["extra"]["topic"] == "钓鱼" and th["a"]["duration_ms"] == 1200
+    assert th["b"]["extra"]["bondWhy"] == "欢喜冤家" and th["b"]["extra"]["quick"] == quick
+    # after each reply: the player picked bubble 2, then 👍, then typed; after the last nothing yet
+    assert [th[k]["next"] for k in "abcd"] == ["quick2", "thumb", "typed", ""]

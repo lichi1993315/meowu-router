@@ -161,8 +161,8 @@
     facets: null, tags: DEFAULT_TAGS, areaCounts: {},
     items: [], total: 0, cost: 0, counts: {}, listLoaded: false, listTok: 0,
     // 玩家对话：玩家 → session 两级；openPl 是展开着的玩家，sesOf 由调用 id 找到所在 session
-    groups: [], openPl: new Set(), sesOf: {}, gapMin: 15,
-    psort: ['time', 'calls', 'sessions', 'len'].includes(localStorage.getItem('theater.chat.sort')) ? localStorage.getItem('theater.chat.sort') : 'time',
+    groups: [], openPl: new Set(), enterPl: new Set(), sesOf: {}, gapMin: 15,
+    psort: ['time', 'turns', 'calls', 'sessions', 'len'].includes(localStorage.getItem('theater.chat.sort')) ? localStorage.getItem('theater.chat.sort') : 'time',
     fopen: localStorage.getItem('theater.filters.open') === '1',
     sel: null, call: null, model: null, callTok: 0, callLoading: false, callError: null,
     lab: { verdict: '', tags: [], note: '', starred: false },
@@ -333,7 +333,7 @@
     const dateTag = !f.date ? '' : f.date === today ? '今天' : f.date === shiftDate(today, -1) ? '昨天' : f.date === shiftDate(today, -2) ? '前天' : '';
     const active = activeFilters(fc, dateTag);
     const top = `<div class="ftop"><label class="search">${ICON.search}<input id="q" type="search" autocomplete="off" placeholder="${S.area === 'chat' ? '搜玩家原话 / 回复 / 名字 / 玩家 id' : S.area === 'background' ? '搜标题 / 内容 / 玩家 id' : '搜玩家 id / 标题 / 台词 / 话题 / 素材'}" value="${esc(f.q)}"><kbd>/</kbd></label>
-      <button class="ftoggle${S.fopen ? ' on' : ''}" data-ftoggle title="${S.fopen ? '收起筛选' : '展开筛选'}">${ICON.filter}筛选${active.length ? `<span class="n">${active.length}</span>` : ''}<span class="chev">${ICON.chev}</span></button></div>`;
+      <button class="ftoggle${S.fopen ? ' on' : ''}" data-ftoggle title="${S.fopen ? '收起筛选' : '展开筛选'}">${ICON.filter}筛选${active.length ? `<span class="n">${active.length}</span>` : ''}<span class="chev"></span></button></div>`;
     const pins = `${f.keyword ? `<div class="fuser kw pop">只看话题<b>「${esc(f.keyword)}」</b><span class="sp"></span><button data-clearkw title="取消这个筛选">✕</button></div>` : ''}
       ${f.user_id ? `<div class="fuser pop">只看玩家 ${userTagHTML(userNameOf(f.user_id), f.user_id, '')}<button data-clearuser title="取消这个筛选">✕</button></div>` : ''}`;
     if (!S.fopen) {
@@ -436,25 +436,29 @@
     const said = s.first ? `<span class="q1">「${esc(s.first)}」</span>${s.last ? `<span class="dots">…</span><span class="q1">「${esc(s.last)}」</span>` : ''}` : '<span class="open">没有玩家原话</span>';
     return `<article class="ses${on ? ' on' : ''}${s.hurt ? ' hurt' : ''}" data-ses="${esc(s.id)}" data-sesu="${esc(p.user_id)}">
       <div class="t"><span class="tm">${spanText(s)}</span><span class="sp"></span>${s.errors ? '<span class="tagerr">出错</span>' : ''}${s.dev ? '<span class="tagdev">开发版</span>' : ''}${countPills(s)}</div>
-      <div class="spk">${s.speakers.slice(0, 4).map((n) => `<span class="sp1"><span class="av">${esc(avatarChar(n))}</span>${esc(n)}</span>`).join('')}${s.speakers.length > 4 ? `<span class="dim">等 ${s.speakers.length} 位</span>` : ''}</div>
+      <div class="spk">${s.speakers.slice(0, 4).map((n) => `<span class="sp1">${face(n, (s.looks || {})[n], 18)}${esc(n)}</span>`).join('')}${s.speakers.length > 4 ? `<span class="dim">等 ${s.speakers.length} 位</span>` : ''}</div>
       <div class="said">${said}</div>
       <div class="s"><span>${s.turns} 句玩家话 · ${s.n < s.calls ? `命中 ${s.n} / 共 ${s.calls}` : s.calls} 次调用${s.missed ? ` · 开场没接上 ${s.missed}` : ''}</span>${s.hurt ? `<span class="hurtn">硬伤 ${s.hurt}</span>` : ''}<span class="sp"></span><b class="nowrap">${yen(s.cost_cny)}</b></div>
     </article>`;
   }
+  // 玩家在这些段里一共回了几句（一句话只算一次）：没回过的标红
+  const plTurnCount = (p) => p.sessions.reduce((a, s) => a + (s.turns || 0), 0);
+  const plTurns = (p) => { const n = plTurnCount(p); return `<b class="pltn${n ? '' : ' zero'}">${n ? `回 ${n} 句` : '没回'}</b>`; };
   function playerHTML(p) {
     const open = S.openPl.has(p.user_id);
     const nm = p.player_name || '';
     return `<div class="pl${open ? ' open' : ''}">
       <div class="plh" data-pl="${esc(p.user_id)}">
         <span class="av me">${esc(avatarChar(nm || '?'))}</span>
-        <span class="pln"><b class="ell">${esc(nm || '未知玩家')}</b><span class="mono dim">${esc(shortId(p.user_id))}</span></span>
+        <span class="pln" data-tip="${esc(p.user_id)}"><b class="ell">${esc(nm || '未知玩家')}</b><span class="dim ell">${p.sessions.length} 段 · ${p.n} 次${S.psort === 'len' ? ` · 每段 ${fmt1(perSes(p))}` : ''}</span></span>
         <span class="sp"></span>
-        <span class="plc">${p.sessions.length} 段 · ${p.n} 次${S.psort === 'len' ? ` · 每段 ${fmt1(perSes(p))}` : ''}</span>
+        ${p.cast && p.cast.faces.length ? `<button class="ch-cast${S.gal && S.gal.uid === p.user_id ? ' on' : ''}" data-gal="${esc(p.user_id)}" data-tip="看 ${esc(nm || '这位玩家')} 的角色">${p.cast.faces.slice(0, 4).map((f) => face(f.name, f, 22)).join('')}${p.cast.faces.length > 4 ? `<small>+${p.cast.faces.length - 4}</small>` : ''}${p.cast.miss ? `<b data-tip="自己生成了、但一次没聊过">${p.cast.miss}</b>` : ''}</button>` : ''}
+        <span class="plc">${plTurns(p)}</span>
         ${p.todo ? `<span class="pill pending">${p.todo}</span>` : p.bad ? `<span class="pill bad">差 ${p.bad}</span>` : ''}
         ${S.f.user_id === p.user_id ? '' : `<button class="plonly" data-onlyuser="${esc(p.user_id)}" data-tip="只看这位玩家（所有日期）">只看</button>`}
-        <span class="chev">${ICON.chev}</span>
+        <span class="chev"></span>
       </div>
-      ${open ? `<div class="pls">${p.sessions.map((s) => sessionHTML(p, s)).join('')}</div>` : ''}
+      ${open ? `<div class="pls${S.enterPl.has(p.user_id) ? ' enter' : ''}">${p.sessions.map((s) => sessionHTML(p, s)).join('')}</div>` : ''}
     </div>`;
   }
   function chatListHTML() {
@@ -462,10 +466,10 @@
       (S.total > S.items.length ? `<div class="more">只汇总了最近 ${num(S.items.length)} 次调用（共 ${num(S.total)} 次），缩小筛选看更早的</div>` : '');
   }
   // 把两级分组摊平成 J / K 的浏览顺序：玩家从新到旧，session 从新到旧，session 里按时间
-  const PSORT = [['time', '最近'], ['calls', '次数'], ['sessions', '段数'], ['len', '每段长度']];
+  const PSORT = [['time', '最近'], ['turns', '回复'], ['calls', '次数'], ['sessions', '段数'], ['len', '每段长度']];
   const perSes = (p) => p.n / Math.max(1, p.sessions.length);
   function sortGroups() {
-    const by = { calls: (p) => p.n, sessions: (p) => p.sessions.length, len: perSes }[S.psort];
+    const by = { turns: plTurnCount, calls: (p) => p.n, sessions: (p) => p.sessions.length, len: perSes }[S.psort];
     S.groups.sort((a, b) => (by ? by(b) - by(a) : 0) || (a.last < b.last ? 1 : a.last > b.last ? -1 : 0));
   }
   function setGroups(res) {
@@ -497,7 +501,7 @@
   function selectSession(sid) {
     const it = S.items.filter((x) => x.ses.id === sid);
     if (!it.length) return;
-    if (it.some((x) => x.id === S.sel)) return;
+    if (it.some((x) => x.id === S.sel)) { if (S.gal) { S.gal = null; renderList(); renderDetail(true); } return; }
     select((it.find((x) => !x.verdict) || it[0]).id, { scroll: false });
   }
   const pillHTML = (v) => `<span class="pill ${v || 'pending'}">${v === 'good' ? '好' : v === 'bad' ? '差' : '待打标'}</span>`;
@@ -561,7 +565,17 @@
     </article>`;
   }
   const speakerChar = (c) => (c.kind === 'station' ? '驿' : avatarChar(c.speaker || c.title));
+  const themFace = (call, x) => (x.kind !== 'station' && call.looks && call.looks[x.speaker] ? face(x.speaker, call.looks[x.speaker], 22) : `<span class="av">${esc(speakerChar(x))}</span>`);
   const avatarChar = (n) => { const t = String(n || '?').trim(); return t ? Array.from(t)[0].toUpperCase() : '?'; };
+  /* ───────── 角色形象（catgen_chars.py）：居民是谁生成的、长什么样 ───────── */
+  const LOOK_SRC = { own: '自己生成', borrow: '别人生成', cat: '猫', unknown: '无生成记录' };
+  const lookText = (l) => (!l ? '' : l.src === 'borrow' ? (l.by_name ? `${l.by_name} 生成` : l.makers ? `${l.makers} 位玩家生成过同名角色` : '别人生成')
+    : l.src === 'own' && l.failed ? '自己生成（失败）' : l.src === 'cat' && l.breed ? `猫 · ${l.breed}` : LOOK_SRC[l.src] || '');
+  function face(name, l, size, cls = '') {
+    const pic = l && l.thumb;
+    return `<span class="ch-face${pic ? ' pic' : ''}${cls ? ' ' + cls : ''}" style="--sz:${size}px" title="${esc(name + (l ? ' · ' + lookText(l) : ''))}">${pic ? `<img src="${esc(l.thumb)}" alt="" loading="lazy">` : esc(avatarChar(name))}${l ? `<i class="ch-dot ${esc(l.src)}"></i>` : ''}</span>`;
+  }
+  const lookTag = (l) => (l ? `<span class="ch-src ${esc(l.src)}">${esc(lookText(l))}</span>` : '');
   function renderList(fresh) {
     const el = $('#list');
     if (!el) return;
@@ -576,7 +590,8 @@
       return;
     }
     const top = el.scrollTop;
-    if (S.area === 'chat') { el.innerHTML = chatListHTML(); el.scrollTop = top; return; }
+    // only a player just opened unfolds; the rest are drawn again as they were (no animation on every redraw)
+    if (S.area === 'chat') { el.innerHTML = chatListHTML(); S.enterPl.clear(); el.scrollTop = top; return; }
     el.innerHTML = S.items.map((it) => cardHTML(it, fresh && fresh.has(it.id))).join('') +
       (S.total > S.items.length ? `<div class="more">只列出最近 ${S.items.length} 条（共 ${num(S.total)} 条），缩小筛选看更早的</div>` : '');
     el.scrollTop = top;
@@ -1106,7 +1121,7 @@
     return `<div class="errbar pop"><span class="ic">!</span><div><b>${kind}${c.status ? ' · HTTP ' + esc(c.status) : ''}${c.duration_ms != null ? ' · ' + secs(c.duration_ms) : ''}</b><p>${esc(c.error)}</p></div></div>`;
   }
   function midHTML(c, m, fresh) {
-    if (c.area === 'chat') return `<div class="mid-in chatv${fresh ? ' fade' : ''}">${chatHeadHTML(c)}${errHTML(c)}${convoSection(c, m)}${secTitle('调用信息', '', '')}<div class="metawrap">${metaHTML(c)}</div>${promptSection(c)}${outputSection(c, m)}${paramsSection(c)}</div>`;
+    if (c.area === 'chat') return `<div class="mid-in chatv${fresh ? ' fade' : ''}">${chatHeadHTML(c)}${castBarHTML(c)}${errHTML(c)}${convoSection(c, m)}${secTitle('调用信息', '', '')}<div class="metawrap">${metaHTML(c)}</div>${promptSection(c)}${outputSection(c, m)}${paramsSection(c)}</div>`;
     if (c.area === 'background') return `<div class="mid-in bgv${fresh ? ' fade' : ''}">${bgHeadHTML(c)}${errHTML(c)}${docSection(c)}${secTitle('调用信息', '', '')}<div class="metawrap">${metaHTML(c)}</div>${promptSection(c)}${outputSection(c, m)}${paramsSection(c)}</div>`;
     return `<div class="mid-in${fresh ? ' fade' : ''}">${headHTML(c, m)}${errHTML(c)}${scriptSection(c, m)}${c.kind === 'polish' ? diffSection(c, m) : ''}${scoreSection(c, m)}${promptSection(c)}${outputSection(c, m)}${paramsSection(c)}</div>`;
   }
@@ -1206,6 +1221,17 @@
       ${flags.length ? `<div class="hurtline pop"><span class="lbl">自动检出</span>${flagChips(flags, 'lg')}</div>` : ''}
       ${chatSibsHTML(c)}</div>`;
   }
+  // 这一段里出场的角色：形象、来源、这段里被调用几次；点一个进这位玩家的角色画廊
+  function castBarHTML(c) {
+    const L = c.looks;
+    if (!L || !Object.keys(L).length) return '';
+    const n = {};
+    for (const x of c.thread || []) if (x.speaker) n[x.speaker] = (n[x.speaker] || 0) + 1;
+    return `<div class="ch-bar">${Object.keys(L).map((nm) => {
+      const l = L[nm];
+      return `<button class="ch-cb" data-galc="${esc(nm)}" data-galu="${esc(c.user_id)}" data-tip="在角色画廊里看 ${esc(nm)}">${face(nm, l, 44, 'sq')}<span class="t"><b>${esc(nm)}${l.vers > 1 ? `<span class="ch-ver">第 ${l.ver} 版</span>` : ''}</b><small>${lookTag(l)}<span>这段 ${n[nm] || 0} 次</span></small></span></button>`;
+    }).join('')}</div>`;
+  }
   function convoSection(c, m) {
     const rounds = roundsOf(c);
     const se = c.session;
@@ -1225,7 +1251,7 @@
     const body = parts.map((pt) => {
       if (pt.fold) return foldHTML(c, m, pt.fold);
       const r = pt.round;
-      const sw = who.length > 1 && r.speaker && r.speaker !== prev ? `<div class="spkchg"><span class="av">${esc(avatarChar(r.speaker))}</span>转向 <b>${esc(r.speaker)}</b></div>` : '';
+      const sw = who.length > 1 && r.speaker && r.speaker !== prev ? `<div class="spkchg">${face(r.speaker, (c.looks || {})[r.speaker], 18)}转向 <b>${esc(r.speaker)}</b></div>` : '';
       if (r.speaker) prev = r.speaker;
       return sw + roundHTML(c, m, r);
     }).join('');
@@ -1249,54 +1275,74 @@
     const player = r.player_text
       ? `<div class="brow me"${go}><div class="bub me"><div class="bn">${src ? `<span class="src" data-tip="这句话是怎么发出的">${esc(src)}</span>` : ''}${esc(pname)}</div><p>${esc(r.player_text)}</p></div><span class="av me">${esc(avatarChar(pname))}</span></div>`
       : `<div class="sysnote"${go}>${r.calls[0].kind === 'resident' ? (r.player_name ? `向 ${esc(r.player_name)} 主动开口` : '居民主动开口') + op : '没有玩家原话'}</div>`;
-    const calls = r.calls.slice().sort(byAt).map((x) => (x.id === c.id ? focusHTML(c, m) : `<div class="brow them" data-goto="${esc(x.id)}"><span class="av">${esc(speakerChar(x.speaker ? x : c))}</span>
-        <div class="bub them${(x.flags || []).length ? ' hurt' : ''}"><div class="bn"><span class="kd" style="--kc:${kindCol(x.kind)}"><i></i>${esc(kindName(x.kind))}</span>${flagChips(x.flags)}</div>${replyParas(x.reply_text)}</div></div>`)).join('');
-    return `<div class="round${cur ? ' cur' : ''}"><div class="rtime">${bjTime(r.at)}${cur ? '<b>正在看</b>' : ''}</div>${player}${calls}${cur ? quickHTML(c) : ''}</div>`;
+    const calls = r.calls.slice().sort(byAt).map((x) => themHTML(c, m, x, x.id === c.id)).join('');
+    return `<div class="round${cur ? ' cur' : ''}"><div class="rtime">${bjTime(r.at)}${cur ? '<b>正在看</b>' : ''}</div>${player}${calls}</div>`;
   }
-  function pieceHTML(c, m, p) {
-    const inner = p.part === 'self_talk';
-    const chk = pieceCheck(c.kind, p.text || '');
-    const via = !inner && !['line', 'reply', 'text'].includes(p.part) ? `<span class="via mono">经 ${esc(p.part)}</span>` : '';
-    const who = p.who ? `<b class="pw" style="--c1:${m.col(p.who)}"><i></i>${esc(p.who)}</b>` : '';
-    return `<div class="pc ${inner ? 'inner' : 'spoken'}${chk.ids.length ? ' hurt' : ''}">
-      <div class="ph2">${who}<span class="ptag">${inner ? ICON.think + '心里话' : ICON.say + '说出口'}</span>${via}${p.mood ? `<span class="mchip">${esc(moodZh(p.mood))}</span>` : ''}<span class="sp"></span>${chk.cap ? `<span class="len${chk.len > chk.cap ? ' over' : ''}">${chk.len} / ${chk.cap} 字</span>` : ''}${flagChips(chk.ids)}</div>
-      <p>${markText(p.text || '', chk.ranges)}</p></div>`;
+  // 对话串里每条回复（方案 A）：台词气泡最显眼；下面常驻一行小号注脚（类型、情绪、话题、动作、好感和理由、耗时、字数），
+  // 居民回复再常驻一排玩家能做的选择（选项 1 / 2、点赞、点踩），玩家接着做了哪个就亮起来。正在看的那条只多一圈描边。
+  const BOND_ZH = { small: '小幅上升', medium: '上升', large: '大幅上升', none: '不变', down: '下降' };
+  const NEXT_ZH = { quick1: 0, quick2: 1, thumb: 'thumb', dislike: 'dislike' };
+  function bondText(b) {
+    if (b == null || b === '') return '';
+    if (typeof b === 'number') return b > 0 ? '+' + b : String(b);
+    return BOND_ZH[b] || String(b);
   }
-  function focusHTML(c, m) {
-    const pieces = Array.isArray(c.pieces) ? c.pieces : [];
-    const ex = isObj(c.reply_extra) ? c.reply_extra : {};
-    const located = new Set();
-    pieces.forEach((p) => pieceCheck(c.kind, p.text || '').ids.forEach((f) => located.add(f)));
-    const rest = (c.flags || []).filter((f) => !located.has(f));
-    const xs = [];
-    if (ex.mood) xs.push(`<span class="xc"><i>情绪</i>${esc(moodZh(ex.mood))}<small>${esc(ex.mood)}</small></span>`);
-    if (ex.topic) xs.push(`<span class="xc"><i>话题</i>${esc(ex.topic)}</span>`);
-    if (ex.bond != null && ex.bond !== '') {
-      const b = ex.bond;
-      const pos = typeof b === 'number' ? b > 0 : /^\+|up|增|升|好/i.test(String(b));
-      const neg = typeof b === 'number' ? b < 0 : /^-|down|降|减|坏/i.test(String(b));
-      xs.push(`<span class="xc bond${pos ? ' pos' : neg ? ' neg' : ''}"><i>好感</i>${esc(typeof b === 'number' && b > 0 ? '+' + b : b)}</span>`);
-    }
-    const tools = c.kind === 'resident' || c.kind === 'station' ? [] : toolCallsOf(c);
-    const acts = tools.map((t) => {
-      const args = Object.entries(t.args).filter(([k]) => !SPOKEN_KEYS.includes(k) && !(k === 'mood' && ex.mood));
-      return `<div class="act"><span class="an">${ICON.act}${esc(TOOL_ZH[t.name] || t.name)}${TOOL_ZH[t.name] ? `<small class="mono">${esc(t.name)}</small>` : ''}</span>${args.map(([k, v]) => `<span class="aa"><i>${esc(FIELD_ZH[k] || k)}</i>${esc(typeof v === 'string' ? (k === 'mood' ? moodZh(v) : v) : JSON.stringify(v))}</span>`).join('')}</div>`;
+  function replyBody(x, cur, c) {
+    const pieces = cur && Array.isArray(c.pieces) ? c.pieces : null;
+    if (pieces && !pieces.length) return { html: '<p class="dim">（空回复：玩家什么也没看到）</p>', ids: ['empty'], len: 0 };
+    const items = pieces ? pieces.map((p) => ({ text: p.text || '', inner: p.part === 'self_talk', who: p.who }))
+      : String(x.reply_text || '').split(/\n+/).filter(Boolean).map((t) => ({ text: t }));
+    if (!items.length) return { html: '<p class="dim">（没有回复）</p>', ids: [], len: 0 };
+    const ids = new Set();
+    let len = 0;
+    const html = items.map((it) => {
+      const chk = pieceCheck(x.kind, it.text);
+      chk.ids.forEach((f) => ids.add(f));
+      if (!it.inner) len += chk.len;
+      return `<p${it.inner ? ' class="inner"' : ''}>${it.who ? `<b class="pwho">${esc(it.who)}</b>` : ''}${it.inner ? '<i class="itag">心里话</i>' : ''}${markText(it.text, chk.ranges)}</p>`;
     }).join('');
-    const body = pieces.length ? pieces.map((p) => pieceHTML(c, m, p)).join('') : `<div class="pc empty hurt"><div class="ph2"><span class="ptag">${ICON.say}说出口</span><span class="sp"></span>${flagChips(['empty'])}</div><p>（空回复：玩家什么也没看到）</p></div>`;
-    return `<div class="brow them focus"><span class="av big">${esc(speakerChar(c))}</span>
-      <div class="fbox pop">
-        <div class="fh"><span class="kd" style="--kc:${kindCol(c.kind)}"><i></i>${esc(kindName(c.kind))}</span><span class="dim">${c.kind === 'station' ? `${pieces.length} 只猫各回一句` : pieces.length > 1 ? pieces.length + ' 段' : ''}</span><span class="sp"></span><span class="mono dim">${bjTime(c.at)} · ${secs(c.duration_ms)}</span></div>
-        ${body}
-        ${xs.length ? `<div class="xrow">${xs.join('')}</div>` : ''}
-        ${ex.bondWhy ? `<div class="why"><i>好感判定的理由</i>${esc(ex.bondWhy)}</div>` : ''}
-        ${acts ? `<div class="acts"><div class="al">工具动作</div>${acts}</div>` : ''}
-        ${rest.length && pieces.length ? `<div class="unloc">整条检出${flagChips(rest)}</div>` : ''}
-      </div></div>`;
+    return { html, ids: [...ids], len };
   }
-  function quickHTML(c) {
-    const q = isObj(c.reply_extra) && Array.isArray(c.reply_extra.quick) ? c.reply_extra.quick : [];
-    if (!q.length) return '';
-    return `<div class="quick"><span class="ql">玩家可点的快捷回复</span><div class="qbs">${q.map((x) => `<span class="qb">${esc(x)}</span>`).join('')}</div></div>`;
+  function replyMeta(x, ex, dur, len) {
+    const cap = LENGTH_CAP[x.kind];
+    const bits = [`<span>${esc(kindName(x.kind))}</span>`];
+    if (ex.mood) bits.push(`<span class="mood">${esc(moodZh(ex.mood))}</span>`);
+    if (ex.topic) bits.push(`<span>${esc(ex.topic)}</span>`);
+    if (Array.isArray(ex.actions) && ex.actions.length) bits.push(`<span>动作 ${esc(ex.actions.map((a) => TOOL_ZH[a] || a).join('、'))}</span>`);
+    const bt = bondText(ex.bond);
+    if (bt) bits.push(`<span class="bond">好感${esc(bt)}${ex.bondWhy ? `<em>（${esc(ex.bondWhy)}）</em>` : ''}</span>`);
+    if (dur != null) bits.push(`<span class="mono">${secs(dur)}</span>`);
+    if (cap) bits.push(`<span class="mono${len > cap ? ' over' : ''}">${len} / ${cap} 字</span>`);
+    return `<div class="rmeta">${bits.join('<i class="sepd">·</i>')}</div>`;
+  }
+  function choicesHTML(x, ex, next) {
+    if (x.kind !== 'resident') return '';
+    const q = Array.isArray(ex.quick) ? ex.quick : [];
+    const pick = NEXT_ZH[next];
+    const chip = (on, label, text) => `<span class="rq${on ? ' on' : ''}"><i>${label}</i>${text ? esc(text) : ''}</span>`;
+    const cs = q.map((t, i) => chip(pick === i, i + 1, t));
+    cs.push(chip(pick === 'thumb', '赞'), chip(pick === 'dislike', '踩'));
+    if (next === 'typed') cs.push(chip(true, '自己打字'));
+    else if (next == null || next === '') cs.push('<span class="rq none">之后没接着回</span>');
+    return `<div class="rqs">${cs.join('')}</div>`;
+  }
+  function themHTML(c, m, x, cur) {
+    const t = cur ? (c.thread || []).find((y) => y.id === c.id) || {} : x;
+    const ex = (cur ? c.reply_extra : x.extra) || {};
+    const body = replyBody(cur ? c : x, cur, c);
+    const ids = [...new Set([...(x.flags || []), ...body.ids])];
+    const tools = cur && c.kind !== 'resident' && c.kind !== 'station' ? toolCallsOf(c) : [];
+    const acts = tools.map((tl) => {
+      const args = Object.entries(tl.args).filter(([k]) => !SPOKEN_KEYS.includes(k) && !(k === 'mood' && ex.mood));
+      return args.length ? `<span class="ract"><b>${esc(TOOL_ZH[tl.name] || tl.name)}</b>${args.map(([k, v]) => `<span><i>${esc(FIELD_ZH[k] || k)}</i>${esc(typeof v === 'string' ? (k === 'mood' ? moodZh(v) : v) : JSON.stringify(v))}</span>`).join('')}</span>` : '';
+    }).join('');
+    const who = x.speaker || c.speaker || '';
+    return `<div class="brow them${cur ? ' cur' : ''}"${cur ? '' : ` data-goto="${esc(x.id)}"`}>${themFace(c, x.speaker ? x : c)}
+      <div class="rcol"><div class="rwho">${esc(who)}${flagChips(ids)}</div>
+        <div class="bub them${ids.length ? ' hurt' : ''}">${body.html}</div>
+        ${replyMeta(x, ex, cur ? c.duration_ms : t.duration_ms, body.len)}
+        ${acts ? `<div class="racts">${acts}</div>` : ''}
+        ${choicesHTML(x, ex, t.next)}</div></div>`;
   }
 
   /* ───────── 后台生成：工具参数排成可读文档 ───────── */
@@ -1440,9 +1486,95 @@
     return `<div class="right-empty fade"><div class="rt-h">打标</div><div class="empty-hint">选中一次调用后，在这里${what}<br><br>改动会立刻存到服务器，打标人记为 <b>${esc(USER)}</b>。</div></div>`;
   }
 
+  /* ───────── 角色画廊：一位玩家生成、借用、聊过的角色，点一个看它的时间线 ───────── */
+  async function openGallery(uid, pick) {
+    if (!uid) return;
+    if (S.gal && S.gal.uid === uid && S.gal.data) { S.gal.pick = pick || S.gal.pick; renderList(); renderDetail(true); return; }
+    const tok = ++S.callTok;
+    S.gal = { uid, pick: pick || '', data: null, error: '' };
+    renderList(); renderDetail(true);
+    try {
+      const d = await api('player_chars?user_id=' + encodeURIComponent(uid));
+      if (tok !== S.callTok || !S.gal || S.gal.uid !== uid) return;
+      S.gal.data = d;
+      if (!S.gal.pick || !d.chars.some((c) => c.name === S.gal.pick)) S.gal.pick = (d.chars.find((c) => c.calls) || d.chars[0] || {}).name || '';
+    } catch (e) {
+      if (S.gal && S.gal.uid === uid) S.gal.error = e.message;
+    }
+    renderDetail(true);
+  }
+  const GAL_GROUPS = [['own', '自己生成'], ['borrow', '用别人生成的'], ['cat', '猫'], ['unknown', '无生成记录']];
+  const lastVer = (c) => (c.versions && c.versions.length ? c.versions[c.versions.length - 1] : null);
+  function galCard(c, max, pick) {
+    if (c.src === 'own' && !(c.versions || []).length) {
+      return `<div class="ch-card fail"><div class="img">生成失败</div><b>${esc(c.name)}</b><small>${c.failures && c.failures.length ? esc(bjShort(c.failures[c.failures.length - 1].made)) : ''}</small></div>`;
+    }
+    const v = lastVer(c), thumb = (v && v.thumb) || c.thumb;
+    // 玩家回了几句最要紧（很多只是角色开口、玩家没接）；调用次数和段数次之
+    const sub = c.calls ? `<span class="tn${c.turns ? '' : ' zero'}">${c.turns ? `玩家回 ${c.turns} 句` : '玩家没回'}</span><small>${c.calls} 次 · ${c.sessions.length} 段</small>` : '<span class="miss">没聊过</span>';
+    return `<button class="ch-card${pick === c.name ? ' on' : ''}" data-galpick="${esc(c.name)}">
+      <div class="img">${thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy">` : `<span class="letter">${esc(avatarChar(c.name))}</span>`}${c.versions && c.versions.length > 1 ? `<span class="badge">${c.versions.length} 版</span>` : ''}</div>
+      <b>${esc(c.name)}</b>${c.src === 'borrow' ? `<small>${esc(lookText(c))}</small>` : ''}<span class="sub">${sub}</span>
+      <i class="bar"><i style="width:${c.calls ? Math.max(6, (c.calls / max) * 100) : 0}%"></i></i></button>`;
+  }
+  function galFocus(c) {
+    const kv = [];
+    if (c.src === 'own') {
+      if ((c.versions || []).length) kv.push(`<span><b>生成</b>${c.versions.map((v) => `第 ${v.ver} 版 ${esc(bjShort(v.made))}${v.code ? ` <i class="mono">${esc(v.code)}</i>` : ''}`).join('，')}</span>`);
+      if ((c.failures || []).length) kv.push(`<span><b>失败</b>${c.failures.length} 次</span>`);
+    }
+    if (c.src === 'borrow') {
+      if (c.by_name || c.by) kv.push(`<span><b>原作者</b>${esc(c.by_name || shortId(c.by))}</span>`, `<span><b>生成</b>${esc(bjShort(c.made))}${c.code ? ` <i class="mono">${esc(c.code)}</i>` : ''}</span>`);
+      else kv.push(`<span><b>原作者</b>${c.makers} 位玩家生成过同名角色，分不出是谁的</span>`);
+      if (c.first) kv.push(`<span><b>首次出现</b>${esc(bjShort(c.first))}</span>`);
+    }
+    if (c.src === 'cat') kv.push(`<span><b>类型</b>岛上的猫${c.breed ? ` · ${esc(c.breed)}${c.thumb ? '（按品种的默认头像，不含换装）' : '（这个品种没有对应头像）'}` : '（对话里没写品种）'}</span>`);
+    if (c.src === 'unknown') kv.push('<span><b>来源</b>没有这个名字的生成记录（可能是用部件搭的、改过名或游戏自带）</span>');
+    kv.push(`<span><b>对话</b>${c.calls ? `${c.calls} 次调用 · ${c.turns} 句玩家话 · ${c.sessions.length} 段` : '无'}</span>`);
+    if (c.last) kv.push(`<span><b>最近</b>${esc(bjShort(c.last))}</span>`);
+    const v = lastVer(c);
+    return `<div class="ch-focus">${face(c.name, { ...c, thumb: (v && v.thumb) || c.thumb }, 64, 'sq')}<div><div class="nm">${esc(c.name)}${lookTag(c)}</div><div class="kv">${kv.join('')}</div></div></div>`;
+  }
+  function galTimeline(c, pname) {
+    const ev = [];
+    for (const s of c.sessions) {
+      const lines = s.lines.map((l) => (l.who === 'me'
+        ? `<div class="brow me"><div class="bub me"><div class="bn">${esc(pname)}</div><p>${esc(l.text)}</p></div></div>`
+        : `<div class="brow them">${face(c.name, c, 22)}<div class="bub them"><div class="bn">${esc(c.name)}</div>${replyParas(l.text)}</div></div>`)).join('');
+      ev.push({ at: s.start, html: `<div class="ch-ev"><section class="ch-seg"><button class="h" data-goto="${esc(s.id)}" data-tip="打开这一段对话"><b>${esc(bjShort(s.start))}–${esc(bjHM(s.end))}</b><span class="dim">这段里 ${s.calls} 次</span><span class="sp"></span><span class="go">看整段 ›</span></button><div class="lines">${lines || '<div class="dim">（没有文字）</div>'}${s.more ? `<div class="dim more">还有 ${s.more} 句，看整段</div>` : ''}</div></section></div>` });
+    }
+    for (const v of c.versions || []) ev.push({ at: v.made, html: `<div class="ch-ev mark own">${face(c.name, { src: 'own', thumb: v.thumb }, 28)}<span>生成第 ${v.ver} 版</span><span class="when">${esc(bjShort(v.made))}</span></div>` });
+    if (c.src === 'borrow' && c.first) ev.push({ at: c.first, mark: true, html: `<div class="ch-ev mark borrow">${face(c.name, c, 28)}<span>第一次出现在对话里</span><span class="when">${esc(bjShort(c.first))}</span></div>` });
+    ev.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.mark ? 1 : -1));
+    if (!c.calls) ev.unshift({ html: `<div class="ch-ev"><div class="ch-empty">还没和 ${esc(c.name)} 说过话</div></div>` });
+    return `<div class="ch-tl">${ev.map((e) => e.html).join('')}</div>`;
+  }
+  function galleryHTML() {
+    const g = S.gal;
+    if (g.error) return `<div class="mid-empty pop">${stageArt('e')}<h2>读不到角色</h2><p>${esc(g.error)}</p><div class="row"><button class="btn pri" data-gal="${esc(g.uid)}">重试</button></div></div>`;
+    if (!g.data) return loadingBlock('正在读取角色…');
+    const d = g.data, chars = d.chars, pname = d.player_name || '玩家';
+    const max = Math.max(1, ...chars.map((c) => c.calls));
+    const count = (k) => chars.filter((c) => c.src === k).length;
+    const failed = chars.filter((c) => c.src === 'own' && !(c.versions || []).length).length;
+    const sum = GAL_GROUPS.filter(([k]) => count(k)).map(([k, t]) => `${t} ${count(k)}${k === 'own' && failed ? `（${failed} 个失败）` : ''}`).join(' · ');
+    const groups = GAL_GROUPS.map(([k, t]) => {
+      const cs = chars.filter((c) => c.src === k);
+      return cs.length ? `<div><div class="ch-grp"><i class="ch-dot ${k}"></i>${t}<span class="mono">${cs.length}</span></div><div class="ch-cards">${cs.map((c) => galCard(c, max, g.pick)).join('')}</div></div>` : '';
+    }).join('');
+    const c = chars.find((x) => x.name === g.pick);
+    return `<div class="mid-in chatv ch-gal"><h1 class="chath">${esc(pname)}<small>${sum || '没有角色记录'}${d.synced ? '' : ' · 角色清单还没从 NAS 同步过来'}</small></h1>
+      <div class="ch-groups">${groups}</div>${c ? galFocus(c) + galTimeline(c, pname) : ''}</div>`;
+  }
   function renderDetail(fresh) {
     const mid = $('#mid'), right = $('#right');
     if (!mid || !right) return;
+    if (S.gal && S.area === 'chat') {
+      mid.innerHTML = galleryHTML();
+      right.innerHTML = rightEmpty();
+      if (fresh) mid.scrollTop = 0;
+      return;
+    }
     if (!S.call || S.call.id !== S.sel) {
       if (S.sel && S.callLoading) { mid.innerHTML = loadingBlock('正在读取这次调用…'); right.innerHTML = ''; return; }
       if (S.sel && S.callError) {
@@ -1491,6 +1623,7 @@
     if (!id) return;
     if (noteTimer) saveLabel();
     S.sel = id; S.selLine = null; S.ldraft = null; S.callError = null;
+    if (S.gal) { S.gal = null; renderList(); }
     writeUrl();
     if (S.area === 'chat') {
       const it = S.items.find((x) => x.id === id);
@@ -1997,7 +2130,7 @@
 
   /* ═════════════ 事件 ═════════════ */
   let qTimer = null;
-  const SEL = '[data-ftoggle],[data-pl],[data-plall],[data-ses],[data-psort],[data-statuser],[data-tab],[data-refresh],[data-fv],[data-fd],[data-ferr],[data-fsaid],[data-dshift],[data-dall],[data-fclear],[data-clearuser],.card[data-id],[data-goto],[data-copy],[data-copylink],[data-onlyuser],[data-sec],[data-secall],[data-om],[data-params],.ln,[data-v],[data-tag],[data-ltag],[data-lsave],[data-lclose],[data-ldel],[data-jump],[data-days],[data-statver],button[data-area],[data-fflag],[data-fkw],[data-clearkw],[data-statkw],[data-statq],[data-cdays],[data-cdev],[data-crange],[data-cdshift],[data-cuser],[data-ckind]';
+  const SEL = '[data-gal],[data-galc],[data-galpick],[data-ftoggle],[data-pl],[data-plall],[data-ses],[data-psort],[data-statuser],[data-tab],[data-refresh],[data-fv],[data-fd],[data-ferr],[data-fsaid],[data-dshift],[data-dall],[data-fclear],[data-clearuser],.card[data-id],[data-goto],[data-copy],[data-copylink],[data-onlyuser],[data-sec],[data-secall],[data-om],[data-params],.ln,[data-v],[data-tag],[data-ltag],[data-lsave],[data-lclose],[data-ldel],[data-jump],[data-days],[data-statver],button[data-area],[data-fflag],[data-fkw],[data-clearkw],[data-statkw],[data-statq],[data-cdays],[data-cdev],[data-crange],[data-cdshift],[data-cuser],[data-ckind]';
   function setArea(area) {
     if (S.tab === 'cost' && AREA_IDS.includes(area)) { S.tab = 'calls'; if (area === S.area) { writeUrl(); renderView(); loadList(false); return; } }
     if (area === S.area || !AREA_IDS.includes(area)) return;
@@ -2022,8 +2155,20 @@
       renderFilters();
       return;
     }
-    if (d.pl) { if (S.openPl.has(d.pl)) S.openPl.delete(d.pl); else S.openPl.add(d.pl); renderList(); renderCount(); return; }
-    if (d.plall != null) { if (d.plall === '1') S.groups.forEach((p) => S.openPl.add(p.user_id)); else S.openPl.clear(); renderList(); renderCount(); return; }
+    if (d.gal) return openGallery(d.gal);
+    if (d.galc) return openGallery(d.galu, d.galc);
+    if (d.galpick != null) { if (S.gal) { S.gal.pick = d.galpick; renderDetail(); } return; }
+    // a player's line: open (or close) their sessions; opening it also shows their characters (the gallery)
+    if (d.pl) {
+      if (S.openPl.has(d.pl)) { S.openPl.delete(d.pl); renderList(); renderCount(); return; }
+      S.openPl.add(d.pl); S.enterPl.add(d.pl); renderCount();
+      return openGallery(d.pl);
+    }
+    if (d.plall != null) {
+      if (d.plall === '1') S.groups.forEach((p) => { if (!S.openPl.has(p.user_id)) { S.openPl.add(p.user_id); S.enterPl.add(p.user_id); } });
+      else S.openPl.clear();
+      renderList(); renderCount(); return;
+    }
     if (d.ses) return selectSession(d.ses);
     if (d.psort) {
       if (S.psort === d.psort) return;

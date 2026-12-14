@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import bug_views
+import catgen_chars
 import llm_ledger
 import theater_prompts
 import theater_store
@@ -137,11 +138,28 @@ def dispatch(handler, parsed, method):
     query = {k: v[-1] for k, v in parse_qs(parsed.query, max_num_fields=20).items()}
     if path.startswith(ROOT + "/api/cost/"):
         return _cost_api(handler, path[len(ROOT) + 10:], query)
+    if path.startswith(catgen_chars.THUMB_URL) and method == "GET":
+        # a player's character, as catgen drew it (deploy/nas/catgen_chars_sync.py); behind the same sign-in
+        file = catgen_chars.thumb_path(path[len(catgen_chars.THUMB_URL):])
+        if file is None:
+            return _json(handler, 404, {"error": "没有这张图"})
+        return _send(handler, 200, file.read_bytes(), "image/webp", {"Cache-Control": "private, max-age=86400"})
+    if path.startswith(catgen_chars.CAT_URL) and method == "GET":
+        # a cat's face: the game's head icon for its breed (deploy/build_cat_heads.py)
+        file = catgen_chars.cat_head_path(path[len(catgen_chars.CAT_URL):])
+        if file is None:
+            return _json(handler, 404, {"error": "没有这张图"})
+        return _send(handler, 200, file.read_bytes(), "image/webp", {"Cache-Control": "private, max-age=86400"})
     with closing(theater_store.connect()) as db:
         if path == ROOT + "/api/list":
             return _json(handler, 200, theater_store.list_calls(db, query, min(500, int(query.get("limit") or 200))))
         if path == ROOT + "/api/sessions":
             return _json(handler, 200, theater_store.list_sessions(db, query))
+        if path == ROOT + "/api/player_chars":
+            uid = query.get("user_id") or ""
+            if not uid:
+                return _json(handler, 400, {"error": "缺少 user_id"})
+            return _json(handler, 200, catgen_chars.player_chars(db, catgen_chars.load(), uid, theater_store._sessions_of))
         if path == ROOT + "/api/facets":
             return _json(handler, 200, theater_store.facets(db, query.get("area") or None))
         if path == ROOT + "/api/stats":

@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import ai_kinds
+import catgen_chars
 
 UTC = timezone.utc
 # Unity's LlmTokenPricing (USD per million tokens, checked 2026-09-15); models not listed have no cost.
@@ -681,6 +682,12 @@ def list_sessions(db, q, limit=20000):
     per_user = {}
     for r in rows:
         per_user.setdefault(r["user_id"], []).append(r)
+    # what each resident looked like (catgen_chars): only once the NAS has sent the character list
+    ix = catgen_chars.load()
+    names = catgen_chars.user_names(db) if ix.records else {}
+    ever = catgen_chars.speakers_ever(db, per_user)
+    cat_breeds = catgen_chars.breeds_of(db, [sp["id"] for spoken in ever.values() for sp in spoken.values()
+                                             if sp["kind"] in catgen_chars.CAT_KINDS])
     for uid, calls in per_user.items():
         sessions = []
         marks = chat_marks(calls)
@@ -689,10 +696,11 @@ def list_sessions(db, q, limit=20000):
             if not mine:
                 continue
             flags = [json.loads(r["flags"] or "[]") for r in mine]
-            speakers = []
+            speakers, speaker_kind = [], {}
             for r in s:
                 if r["speaker"] and r["speaker"] not in speakers:
                     speakers.append(r["speaker"])
+                    speaker_kind[r["speaker"]] = r["kind"]
             said = [r["player_text"] for r in s if r["player_text"]]
             sessions.append({
                 "id": s[0]["id"], "start": s[0]["at"], "end": s[-1]["at"], "calls": len(s), "n": len(mine),
@@ -704,12 +712,22 @@ def list_sessions(db, q, limit=20000):
                 "first": said[0] if said else "", "last": said[-1] if len(said) > 1 else "",
                 "turns": sum(1 for r in s if marks.get(r["id"], {}).get("source") and not marks[r["id"]].get("echo")),
                 "missed": sum(1 for r in s if marks.get(r["id"], {}).get("opener") == "missed")})
+            cat_call = {}
+            for r in s:
+                if r["kind"] in catgen_chars.CAT_KINDS and r["speaker"]:
+                    cat_call.setdefault(r["speaker"], r["id"])
+            if ix.records or cat_call:
+                breed = catgen_chars.breeds_of(db, list(cat_call.values()))
+                sessions[-1]["looks"] = {n: catgen_chars.resolve(ix, uid, n, speaker_kind[n], s[0]["at"], names,
+                                                                 breed.get(cat_call.get(n), ""))
+                                         for n in speakers}
         if not sessions:
             continue
         sessions.sort(key=lambda x: x["end"], reverse=True)
         name = next((r["player_name"] for r in sorted(calls, key=lambda r: r["at"], reverse=True) if r["player_name"]), "")
         out["players"].append({
             "user_id": uid, "player_name": name, "last": sessions[0]["end"], "sessions": sessions,
+            "cast": catgen_chars.player_cast(ix, uid, ever.get(uid, {}), names, breeds=cat_breeds),
             **{k: sum(s[k] for s in sessions) for k in ("n", "todo", "good", "bad", "hurt", "errors", "cost_cny")}})
     out["players"].sort(key=lambda p: p["last"], reverse=True)
     return out
@@ -741,6 +759,27 @@ def facets(db, area=None):
             "tags_by_area": {a: list(t) for a, t in TAGS_BY_AREA.items()},
             "flags": [{"id": f, "name": ai_kinds.FLAG_NAMES[f]} for f in (ai_kinds.THEATER_FLAG_KEYS if (area or "theater") == "theater" else ai_kinds.CHAT_FLAG_KEYS)],
             "background_percent": ai_kinds.BACKGROUND_PERCENT}
+
+
+def _thread_details(db, thread):
+    """What every reply in a thread carried besides its words (mood, topic, bond, quick replies, actions; ai_kinds.reply_of)
+    and its time; and, after a resident's reply, what the player did next with that resident (`next`: a SOURCES key of
+    their next words to it, "" when that resident spoke again first or the session ended)."""
+    ids = [t["id"] for t in thread]
+    got = {}
+    for k in range(0, len(ids), 500):
+        part = ids[k:k + 500]
+        for r in db.execute(f"SELECT id, kind, response, duration_ms FROM calls WHERE id IN ({','.join('?' * len(part))})", part):
+            try:
+                _, extra = ai_kinds.reply_of(r["kind"], _unpack(r["response"]))
+            except (ValueError, TypeError, zlib.error):
+                extra = {}
+            got[r["id"]] = (extra, r["duration_ms"])
+    for i, t in enumerate(thread):
+        t["extra"], t["duration_ms"] = got.get(t["id"], ({}, None))
+        if t["kind"] == "resident":
+            nxt = next((x for x in thread[i + 1:] if x["kind"] == "resident" and x.get("speaker") == t.get("speaker")), None)
+            t["next"] = nxt.get("source", "") if nxt and nxt.get("player_text") else ""
 
 
 def get_call(db, ident):
@@ -793,6 +832,7 @@ def get_call(db, ident):
         if t.get("source"):
             t["source_name"] = SOURCES[t["source"]]
         thread.append(t)
+    _thread_details(db, thread)
     mine = marks.get(ident, {})
     call.update(mine)
     if mine.get("source"):
@@ -800,6 +840,18 @@ def get_call(db, ident):
     call["session"] = {"start": thread[0]["at"], "end": thread[-1]["at"], "calls": len(thread),
                        "gap_minutes": int(SESSION_GAP.total_seconds() // 60)} if thread else None
     call["thread"] = thread
+    ix = catgen_chars.load()
+    kinds, cat_call = {}, {}
+    for t in thread:
+        if t.get("speaker"):
+            kinds.setdefault(t["speaker"], t["kind"])
+            if t["kind"] in catgen_chars.CAT_KINDS:
+                cat_call.setdefault(t["speaker"], t["id"])
+    if thread and (ix.records or cat_call):
+        names = catgen_chars.user_names(db) if ix.records else {}
+        breed = catgen_chars.breeds_of(db, list(cat_call.values()))
+        call["looks"] = {n: catgen_chars.resolve(ix, call["user_id"], n, k, thread[0]["at"], names, breed.get(cat_call.get(n), ""))
+                         for n, k in kinds.items()}
     return call
 
 
