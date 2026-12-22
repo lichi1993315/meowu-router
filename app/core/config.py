@@ -53,6 +53,16 @@ TEXT_RELAY_TIMEOUT_SECONDS = float(
 PORT = int(os.getenv("PORT", "8000"))
 DB_PATH = os.getenv("DB_PATH", "/app/data/conversations.db")
 
+# 通用可控响应缓存配置（独立 SQLite 文件，不与 conversations.db 争抢写锁）
+RESPONSE_CACHE_DB_PATH = (
+    os.getenv("RESPONSE_CACHE_DB_PATH", "").strip()
+    or str(Path(DB_PATH).parent / "response_cache.db")
+)
+RESPONSE_CACHE_MAX_MEMORY = int(os.getenv("RESPONSE_CACHE_MAX_MEMORY", "2048"))
+RESPONSE_CACHE_MAX_ROWS = int(os.getenv("RESPONSE_CACHE_MAX_ROWS", "20000"))
+RESPONSE_CACHE_DEFAULT_TTL_SECONDS = int(os.getenv("RESPONSE_CACHE_DEFAULT_TTL_SECONDS", "604800"))
+RESPONSE_CACHE_MAX_TTL_SECONDS = int(os.getenv("RESPONSE_CACHE_MAX_TTL_SECONDS", "2592000"))
+
 R2_ENDPOINT = os.getenv("R2_ENDPOINT", "")
 R2_ACCESS_KEY_ID = os.getenv("R2_ACCESS_KEY_ID", "")
 R2_SECRET_ACCESS_KEY = os.getenv("R2_SECRET_ACCESS_KEY", "")

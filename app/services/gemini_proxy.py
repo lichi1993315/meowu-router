@@ -22,8 +22,11 @@ from app.core.config import (
     XCODEBEST_BASE_URL,
 )
 from app.core.logging import log
-from app.services import sessions
+from app.services import response_cache, sessions
 from app.utils.crypto import FernetConfigError, decrypt_payload
+
+# 通用响应缓存单例（支持在测试中替换为临时库实例）
+RESPONSE_CACHE = response_cache.DEFAULT_RESPONSE_CACHE
 
 _FINISH_REASON_MAP = {
     "STOP": "stop",
@@ -50,7 +53,14 @@ _MODEL_TYPE_FIELDS = (
     "llmProvider",
 )
 _SERVER_ONLY_FIELDS = set(_API_KEY_FIELDS + _API_BASE_FIELDS + _MODEL_TYPE_FIELDS)
-_SERVER_ONLY_FIELDS.update({"api_version", "apiVersion"})
+_SERVER_ONLY_FIELDS.update({
+    "api_version",
+    "apiVersion",
+    # 服务端缓存控制字段，转发上游模型前必须剥离
+    "router_cache_key",
+    "router_cache_ttl",
+    "router_cache_bypass",
+})
 
 _PROVIDER_ALIASES = {
     "anthropic": "anthropic",
@@ -962,6 +972,76 @@ async def handle_chat_completions(
         upstream_api_base = _extract_api_base(request_json)
         api_version = _extract_api_version(request_json)
 
+        # 显式开启服务端响应缓存（仅服务端托管密钥文本请求可用，避免误缓存普通对话）
+        raw_cache_key: str | None = None
+        cache_ttl = 0
+        cache_bypass = False
+        cache_digest: str | None = None
+        cache_header: str | None = None
+        if not use_client_model:
+            raw_cache_key, cache_ttl, cache_bypass = response_cache.parse_cache_options(request_json)
+            if raw_cache_key:
+                cache_digest = response_cache.build_cache_digest(
+                    raw_key=raw_cache_key,
+                    model=litellm_model,
+                    reasoning_effort=request_json.get("reasoning_effort"),
+                    response_format=request_json.get("response_format"),
+                )
+                cache_header = "BYPASS" if cache_bypass else "MISS"
+
+        inflight_leader = False
+        inflight_fut: asyncio.Future | None = None
+        if cache_digest and not cache_bypass:
+            cached_payload = await RESPONSE_CACHE.get(cache_digest)
+            if cached_payload is not None:
+                duration_ms = (datetime.now() - start_time).total_seconds() * 1000
+                log(f"[cache] HIT key={raw_cache_key[:80]} ({duration_ms:.1f}ms)")
+                asyncio.create_task(
+                    sessions.save_response_to_file(
+                        response_json=cached_payload,
+                        response_status=200,
+                        duration_ms=duration_ms,
+                        user_id=user_id,
+                        filepath=filepath,
+                        timestamp_iso=timestamp_iso,
+                    )
+                )
+                return JSONResponse(
+                    content=cached_payload,
+                    status_code=200,
+                    headers={"X-Router-Cache": "HIT"},
+                )
+
+            # 同键并发未命中时走单飞合并，避免同时触发多次重复上游调用
+            is_leader, fut = RESPONSE_CACHE.acquire_inflight(cache_digest)
+            if is_leader:
+                inflight_leader = True
+                inflight_fut = fut
+            else:
+                try:
+                    shared = await asyncio.shield(fut)
+                except Exception:
+                    shared = None
+                if shared is not None:
+                    hit_payload = response_cache.make_cached_hit_payload(shared)
+                    duration_ms = (datetime.now() - start_time).total_seconds() * 1000
+                    log(f"[cache] HIT(coalesced) key={raw_cache_key[:80]} ({duration_ms:.1f}ms)")
+                    asyncio.create_task(
+                        sessions.save_response_to_file(
+                            response_json=hit_payload,
+                            response_status=200,
+                            duration_ms=duration_ms,
+                            user_id=user_id,
+                            filepath=filepath,
+                            timestamp_iso=timestamp_iso,
+                        )
+                    )
+                    return JSONResponse(
+                        content=hit_payload,
+                        status_code=200,
+                        headers={"X-Router-Cache": "HIT"},
+                    )
+
         def _kwargs_for(api_key: str | None, api_base: str | None) -> dict[str, Any]:
             transport_model, transport_provider, transport_base = _resolve_litellm_transport(
                 litellm_model,
@@ -979,28 +1059,50 @@ async def handle_chat_completions(
 
         relay = None if use_client_model else _server_text_relay(provider, upstream_api_base)
         response_json = None
-        if relay:
-            # Relay first; any error or a slow answer falls back to Vertex.
-            try:
-                relay_kwargs = _relay_litellm_kwargs(request_json, relay, litellm_model, api_version)
-                response_json = await asyncio.wait_for(
-                    _call_litellm_chat_completion(relay_kwargs),
-                    timeout=TEXT_RELAY_TIMEOUT_SECONDS,
-                )
-                response_status = 200
-            except Exception as exc:
-                reason = "timeout" if isinstance(exc, asyncio.TimeoutError) else type(exc).__name__
-                detail = _redact_secret_text(str(exc), relay["api_key"])[:300]
-                log(f"{relay['name']} text call failed ({reason}: {detail}); falling back to Vertex")
-                response_json = None
+        response_status = 502
+        cacheable_result: dict[str, Any] | None = None
+        try:
+            if relay:
+                # Relay first; any error or a slow answer falls back to Vertex.
+                try:
+                    relay_kwargs = _relay_litellm_kwargs(request_json, relay, litellm_model, api_version)
+                    response_json = await asyncio.wait_for(
+                        _call_litellm_chat_completion(relay_kwargs),
+                        timeout=TEXT_RELAY_TIMEOUT_SECONDS,
+                    )
+                    response_status = 200
+                except Exception as exc:
+                    reason = "timeout" if isinstance(exc, asyncio.TimeoutError) else type(exc).__name__
+                    detail = _redact_secret_text(str(exc), relay["api_key"])[:300]
+                    log(f"{relay['name']} text call failed ({reason}: {detail}); falling back to Vertex")
+                    response_json = None
 
-        if response_json is None:
-            litellm_kwargs = _kwargs_for(upstream_api_key, upstream_api_base)
-            try:
-                response_json = await _call_litellm_chat_completion(litellm_kwargs)
-                response_status = 200
-            except Exception as exc:
-                response_json, response_status = _litellm_error_payload(exc, upstream_api_key)
+            if response_json is None:
+                litellm_kwargs = _kwargs_for(upstream_api_key, upstream_api_base)
+                try:
+                    response_json = await _call_litellm_chat_completion(litellm_kwargs)
+                    response_status = 200
+                except Exception as exc:
+                    response_json, response_status = _litellm_error_payload(exc, upstream_api_key)
+
+            # 仅缓存成功的合法非空响应，防止坏 JSON 或错误结果污染缓存
+            if (
+                cache_digest
+                and raw_cache_key
+                and response_status == 200
+                and response_cache.is_cacheable_response(response_json, request_json.get("response_format"))
+            ):
+                cacheable_result = response_json
+                await RESPONSE_CACHE.set(
+                    cache_digest,
+                    raw_key=raw_cache_key,
+                    model=litellm_model,
+                    data=response_json,
+                    ttl=cache_ttl,
+                )
+        finally:
+            if inflight_leader and cache_digest and inflight_fut is not None:
+                RESPONSE_CACHE.release_inflight(cache_digest, inflight_fut, cacheable_result)
 
         duration_ms = (datetime.now() - start_time).total_seconds() * 1000
 
@@ -1015,7 +1117,8 @@ async def handle_chat_completions(
             )
         )
 
-        return JSONResponse(content=response_json, status_code=response_status)
+        resp_headers = {"X-Router-Cache": cache_header} if cache_header else None
+        return JSONResponse(content=response_json, status_code=response_status, headers=resp_headers)
     except httpx.TimeoutException:
         raise HTTPException(status_code=504, detail="Upstream timeout")
     except httpx.RequestError as exc:

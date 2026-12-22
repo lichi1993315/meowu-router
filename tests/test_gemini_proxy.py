@@ -168,3 +168,136 @@ def test_skywalk_error_or_timeout_falls_back_to_vertex(monkeypatch) -> None:
         calls, body = _run_chat_with_upstreams(monkeypatch, behavior)
         assert calls == ["https://relay.test/v1beta", "https://vertex.test"]
         assert body["choices"][0]["message"]["content"] == "vertex"
+
+
+def _setup_cache_env(monkeypatch, tmp_path):
+    """配置带独立临时缓存库与假上游调用的测试环境。"""
+    from app.services.response_cache import ResponseCache
+
+    cache = ResponseCache(db_path=tmp_path / "response_cache.db")
+    monkeypatch.setattr(gemini_proxy, "RESPONSE_CACHE", cache)
+    monkeypatch.setattr(gemini_proxy, "GEMINI_API_KEY", "vertex-key")
+    monkeypatch.setattr(gemini_proxy, "GEMINI_SDK_URL", "https://vertex.test")
+    monkeypatch.setattr(gemini_proxy, "XCODEBEST_API_KEY", "")
+    monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_API_KEY", "")
+    monkeypatch.setattr(gemini_proxy, "DEFAULT_LLM_PROVIDER", "vertex_ai")
+    monkeypatch.setattr(gemini_proxy.sessions, "build_log_filepath", lambda *_a, **_k: ("x", "t"))
+
+    async def _noop(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(gemini_proxy.sessions, "save_request_to_file", _noop)
+    monkeypatch.setattr(gemini_proxy.sessions, "save_response_to_file", _noop)
+    return cache
+
+
+def test_router_cache_miss_hit_strip_and_sqlite_persistence(monkeypatch, tmp_path) -> None:
+    """验证缓存未命中→命中直返、剥离服务端缓存字段、零计费与重启后 SQLite 持久命中。"""
+    import asyncio as _asyncio
+    from app.services.response_cache import ResponseCache
+
+    _setup_cache_env(monkeypatch, tmp_path)
+    seen_kwargs = []
+
+    async def fake_call(kwargs):
+        seen_kwargs.append(dict(kwargs))
+        return {
+            "id": "chatcmpl-1",
+            "model": "gemini-3.5-flash-lite",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"ok":true}'}}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 200, "total_tokens": 700},
+        }
+
+    monkeypatch.setattr(gemini_proxy, "_call_litellm_chat_completion", fake_call)
+    req_body = {
+        "model": "gemini-3.5-flash-lite",
+        "reasoning_effort": "minimal",
+        "router_cache_key": "first-talk:v2:p1:zh:摸鱼:default",
+        "router_cache_ttl": 3600,
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}}},
+    }
+
+    # 第 1 次：未命中，走上游且剥离 router_cache_* 字段
+    r1 = _asyncio.run(gemini_proxy.handle_chat_completions(_chat_request(req_body), None, set()))
+    assert r1.status_code == 200
+    assert r1.headers.get("x-router-cache") == "MISS"
+    assert len(seen_kwargs) == 1
+    assert "router_cache_key" not in seen_kwargs[0]
+    assert "router_cache_ttl" not in seen_kwargs[0]
+    assert "router_cache_bypass" not in seen_kwargs[0]
+
+    # 第 2 次：命中内存缓存，不打上游且计费 token 归零
+    r2 = _asyncio.run(gemini_proxy.handle_chat_completions(_chat_request(req_body), None, set()))
+    assert r2.status_code == 200
+    assert r2.headers.get("x-router-cache") == "HIT"
+    assert len(seen_kwargs) == 1
+    body2 = json.loads(r2.body)
+    assert body2["choices"][0]["message"]["content"] == '{"ok":true}'
+    assert body2["usage"]["total_tokens"] == 0
+    assert body2["router_cache"] == "hit"
+
+    # 模拟容器重启（内存清空、保留同一 SQLite 文件）：仍应命中
+    monkeypatch.setattr(gemini_proxy, "RESPONSE_CACHE", ResponseCache(db_path=tmp_path / "response_cache.db"))
+    r3 = _asyncio.run(gemini_proxy.handle_chat_completions(_chat_request(req_body), None, set()))
+    assert r3.headers.get("x-router-cache") == "HIT"
+    assert len(seen_kwargs) == 1
+
+    # 同 key 但 schema 变化时不应串用旧缓存
+    req_changed_schema = {
+        **req_body,
+        "response_format": {"type": "json_schema", "json_schema": {"name": "s2", "schema": {"type": "object", "required": ["x"]}}},
+    }
+    r4 = _asyncio.run(gemini_proxy.handle_chat_completions(_chat_request(req_changed_schema), None, set()))
+    assert r4.headers.get("x-router-cache") == "MISS"
+    assert len(seen_kwargs) == 2
+
+    # router_cache_bypass=True 应跳过旧缓存并刷新
+    r5 = _asyncio.run(
+        gemini_proxy.handle_chat_completions(_chat_request({**req_body, "router_cache_bypass": True}), None, set())
+    )
+    assert r5.headers.get("x-router-cache") == "BYPASS"
+    assert len(seen_kwargs) == 3
+
+
+def test_router_cache_skips_invalid_json_and_coalesces_inflight(monkeypatch, tmp_path) -> None:
+    """验证非法 JSON 不污染缓存，且同键并发请求走单飞合并仅调用一次上游。"""
+    import asyncio as _asyncio
+
+    _setup_cache_env(monkeypatch, tmp_path)
+    calls = 0
+
+    async def bad_then_good(_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"choices": [{"message": {"content": "{truncated"}}]}
+        await _asyncio.sleep(0.05)
+        return {"choices": [{"message": {"content": '{"opening":{"say":"ok"}}'}}]}
+
+    monkeypatch.setattr(gemini_proxy, "_call_litellm_chat_completion", bad_then_good)
+    req_body = {
+        "model": "gemini-3.5-flash-lite",
+        "router_cache_key": "first-talk:v2:p1:zh:暴富:default",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}}},
+    }
+
+    # 第 1 次返回截断 JSON：不应写入缓存
+    r_bad = _asyncio.run(gemini_proxy.handle_chat_completions(_chat_request(req_body), None, set()))
+    assert r_bad.status_code == 200
+    assert r_bad.headers.get("x-router-cache") == "MISS"
+    assert calls == 1
+
+    # 第 2、3 次并发同键请求：应单飞合并，仅触发 1 次上游（calls 从 1 变 2）
+    async def run_two():
+        return await _asyncio.gather(
+            gemini_proxy.handle_chat_completions(_chat_request(req_body), None, set()),
+            gemini_proxy.handle_chat_completions(_chat_request(req_body), None, set()),
+        )
+
+    ra, rb = _asyncio.run(run_two())
+    assert calls == 2
+    assert {ra.headers.get("x-router-cache"), rb.headers.get("x-router-cache")} == {"MISS", "HIT"}
+    assert json.loads(ra.body)["choices"][0]["message"]["content"] == '{"opening":{"say":"ok"}}'
+    assert json.loads(rb.body)["choices"][0]["message"]["content"] == '{"opening":{"say":"ok"}}'
