@@ -51,3 +51,7 @@ COPY bug_store.py bug_ingest.py bug_views.py bug_feishu.py bug_tasks.py /app/
 # AI-call review board (/theater: theater, player chats, sampled background writing) and its log importer.
 COPY theater_store.py theater_prompts.py ai_kinds.py theater_ingest.py theater_views.py llm_ledger.py catgen_chars.py /app/
 COPY theater_static /app/theater_static
+
+# 《喵呜桌面伙伴》独立行为数据监控台 (/desktop)
+COPY desktop_monitor_store.py desktop_monitor_views.py /app/
+COPY desktop_static /app/desktop_static

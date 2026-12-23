@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import jieba
 
 import bug_views
+import desktop_monitor_views
 import theater_views
 
 PORT = int(os.getenv("ADMIN_PORT", "9095"))
@@ -1012,6 +1013,7 @@ def render_main_page(message, page=1, sort=DEFAULT_USER_SORT, search=""):
     <h1>用户管理后台</h1>
     {message}
     <div style="display:flex; justify-content:flex-end; margin-bottom:14px;">
+        <a class="btn btn-save" href="/desktop">喵呜桌面数据监控台</a>
         <a class="btn btn-view" href="{escape(os.getenv('BUG_BOARD_URL', 'https://api.meowuisland.com/bugs'))}">Router Bug 看板</a>
         <a class="btn btn-black" href="/logout">退出登录</a>
     </div>
@@ -1305,7 +1307,7 @@ class Handler(BaseHTTPRequestHandler):
         return is_authenticated(self.headers.get("Cookie", ""))
 
     def do_GET(self):
-        if bug_views.serve(self) or theater_views.serve(self):
+        if bug_views.serve(self) or theater_views.serve(self) or desktop_monitor_views.serve(self):
             return
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
@@ -1391,7 +1393,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_html(html_page('<div class="error">页面不存在</div><a class="btn btn-player" href="/">返回列表</a>'), 404)
 
     def do_POST(self):
-        if bug_views.serve(self) or theater_views.serve(self, "POST"):
+        if bug_views.serve(self) or theater_views.serve(self, "POST") or desktop_monitor_views.serve(self, "POST"):
             return
         parsed = urlparse(self.path)
 
