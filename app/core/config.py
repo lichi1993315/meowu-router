@@ -26,8 +26,7 @@ GEMINI_SDK_URL = (
     else "https://generativelanguage.googleapis.com/v1beta"
 )
 
-# Text chat on the server's Gemini key goes through the Skywalk relay when a
-# Skywalk key is set; image generation and embeddings stay on GEMINI_SDK_URL.
+# 服务端托管密钥的 Gemini 文本对话优先走 Skywalk 中继（配了 Key 时生效），图片与 embedding 保持直连 GEMINI_SDK_URL。
 SKYWALK_GEMINI_API_KEY = os.getenv("SKYWALK_GEMINI_API_KEY", "").strip()
 _skywalk_base_url = (
     os.getenv("SKYWALK_GEMINI_BASE_URL", "").strip() or "https://ai.skywalk.cloud"
@@ -37,13 +36,7 @@ SKYWALK_GEMINI_BASE_URL = (
     if _skywalk_base_url.endswith("/v1beta")
     else f"{_skywalk_base_url}/v1beta"
 )
-# xcodebest (OpenAI-compatible) takes precedence over Skywalk when its key is set.
-# Use the direct line: the Cloudflare entry caps upstream waits at 100 s.
-XCODEBEST_API_KEY = os.getenv("XCODEBEST_API_KEY", "").strip()
-XCODEBEST_BASE_URL = (
-    os.getenv("XCODEBEST_BASE_URL", "").strip() or "https://ovh.xcodebest.com/v1"
-).rstrip("/")
-# A relay call that errors or exceeds this many seconds is retried on Vertex.
+# Skywalk 中继报错或超时（秒）后自动回退 Vertex AI 兜底。
 TEXT_RELAY_TIMEOUT_SECONDS = float(
     os.getenv("TEXT_RELAY_TIMEOUT_SECONDS", "").strip()
     or os.getenv("SKYWALK_GEMINI_TIMEOUT_SECONDS", "").strip()

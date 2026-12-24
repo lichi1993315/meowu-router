@@ -71,34 +71,78 @@ def test_client_vertex_uses_api_key_transport_and_custom_url() -> None:
     )
 
 
-def test_server_text_relay_prefers_xcodebest_then_skywalk(monkeypatch) -> None:
+def test_server_text_relay_uses_skywalk_and_respects_custom_route(monkeypatch) -> None:
+    """验证服务端文本对话仅走 Skywalk 中继，自定义 api_base 或非 Gemini 渠道保持直连。"""
     monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_API_KEY", "skywalk-key")
     monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_BASE_URL", "https://sky.test/v1beta")
-    monkeypatch.setattr(gemini_proxy, "XCODEBEST_API_KEY", "xcode-key")
-    monkeypatch.setattr(gemini_proxy, "XCODEBEST_BASE_URL", "https://xc.test/v1")
 
-    assert gemini_proxy._server_text_relay("vertex_ai", None)["name"] == "xcodebest"
-    monkeypatch.setattr(gemini_proxy, "XCODEBEST_API_KEY", "")
-    assert gemini_proxy._server_text_relay("vertex_ai", None)["name"] == "skywalk"
-    # A client-chosen api_base and non-Gemini providers keep their own route.
+    relay = gemini_proxy._server_text_relay("vertex_ai", None)
+    assert relay == {
+        "name": "skywalk",
+        "protocol": "gemini",
+        "api_key": "skywalk-key",
+        "api_base": "https://sky.test/v1beta",
+    }
     assert gemini_proxy._server_text_relay("vertex_ai", "https://c.test") is None
     assert gemini_proxy._server_text_relay("openai", None) is None
     monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_API_KEY", "")
     assert gemini_proxy._server_text_relay("vertex_ai", None) is None
 
 
-def test_xcodebest_kwargs_use_openai_protocol_and_gemini_safe_tools() -> None:
-    relay = {"name": "xcodebest", "protocol": "openai", "api_key": "k", "api_base": "https://xc.test/v1"}
-    body = {
-        "model": "gemini-3.5-flash-lite",
-        "messages": [{"role": "user", "content": "hi"}],
-        "tools": [{"type": "function", "function": {"name": "f", "parameters": {
-            "type": "object", "properties": {"x": {"anyOf": [{"type": "string"}, {"type": "null"}]}}}}}],
-    }
-    kw = gemini_proxy._relay_litellm_kwargs(body, relay, "vertex_ai/gemini-3.5-flash-lite", None)
-    assert kw["model"] == "openai/gemini-3.5-flash-lite"
-    assert kw["api_base"] == "https://xc.test/v1"
-    assert "anyOf" not in json.dumps(kw["tools"])
+def test_thinking_level_model_classifiers() -> None:
+    """验证新一代 thinkingLevel 模型与 minimal/medium 档位识别器（不依赖 litellm）。"""
+    assert gemini_proxy._is_thinking_level_gemini_model("gemini-helium") is True
+    assert gemini_proxy._is_thinking_level_gemini_model("gemini/gemini-helium") is True
+    assert gemini_proxy._is_thinking_level_gemini_model("vertex_ai/gemini-4-hydrogen") is True
+    assert gemini_proxy._is_thinking_level_gemini_model("gemini-3.8-flash") is True
+    assert gemini_proxy._is_thinking_level_gemini_model("gemini-2.5-flash") is False
+    assert gemini_proxy._is_thinking_level_gemini_model("gpt-5.5") is False
+
+    assert gemini_proxy._supports_minimal_and_medium_thinking_level("gemini-helium") is True
+    assert gemini_proxy._supports_minimal_and_medium_thinking_level("gemini/gemini-3.5-flash-lite") is True
+    assert gemini_proxy._supports_minimal_and_medium_thinking_level("gemini-3.8-flash") is False
+
+
+def test_litellm_gemini_thinking_level_compat_for_helium_and_flash() -> None:
+    """验证 gemini-helium / Gemini 4+ 走 thinkingLevel 而不发 thinkingBudget，且不破坏 3.8-flash。"""
+    import pytest
+
+    litellm_vg = pytest.importorskip(
+        "litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini"
+    )
+    gemini_proxy._ensure_litellm_gemini_thinking_compat()
+    cfg = litellm_vg.VertexGeminiConfig()
+
+    # gemini-helium、gemini-4-hydrogen 应识别为新一代 thinkingLevel 模型；2.5 仍保持 thinkingBudget
+    assert cfg._is_gemini_3_or_newer("gemini-helium") is True
+    assert cfg._is_gemini_3_or_newer("gemini/gemini-helium") is True
+    assert cfg._is_gemini_3_or_newer("vertex_ai/gemini-4-hydrogen") is True
+    assert cfg._is_gemini_3_or_newer("gemini-2.5-flash") is False
+
+    # gemini-helium 的 minimal/low/medium/high/none 均映射为 thinkingLevel，绝不出现 thinkingBudget
+    for effort, expected_level, expected_thoughts in [
+        ("minimal", "minimal", True),
+        ("low", "low", True),
+        ("medium", "medium", True),
+        ("high", "high", True),
+        ("none", "minimal", False),
+    ]:
+        mapped = cfg.map_openai_params(
+            {"reasoning_effort": effort},
+            {},
+            model="gemini-helium",
+            drop_params=True,
+        )
+        tc = mapped["thinkingConfig"]
+        assert tc["thinkingLevel"] == expected_level
+        assert tc["includeThoughts"] is expected_thoughts
+        assert "thinkingBudget" not in tc
+
+    # gemini-3.5-flash-lite 保留 minimal；gemini-3.8-flash 因 Vertex 不支持 minimal 保持安全回落 low
+    mapped_lite = cfg.map_openai_params({"reasoning_effort": "minimal"}, {}, model="gemini-3.5-flash-lite", drop_params=True)
+    assert mapped_lite["thinkingConfig"]["thinkingLevel"] == "minimal"
+    mapped_38 = cfg.map_openai_params({"reasoning_effort": "minimal"}, {}, model="gemini-3.8-flash", drop_params=True)
+    assert mapped_38["thinkingConfig"]["thinkingLevel"] == "low"
 
 
 def _chat_request(body: dict):
@@ -118,7 +162,6 @@ def _run_chat_with_upstreams(monkeypatch, relay_behavior):
 
     monkeypatch.setattr(gemini_proxy, "GEMINI_API_KEY", "vertex-key")
     monkeypatch.setattr(gemini_proxy, "GEMINI_SDK_URL", "https://vertex.test")
-    monkeypatch.setattr(gemini_proxy, "XCODEBEST_API_KEY", "")
     monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_API_KEY", "skywalk-key")
     monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_BASE_URL", "https://relay.test/v1beta")
     monkeypatch.setattr(gemini_proxy, "TEXT_RELAY_TIMEOUT_SECONDS", 0.05)
@@ -178,7 +221,6 @@ def _setup_cache_env(monkeypatch, tmp_path):
     monkeypatch.setattr(gemini_proxy, "RESPONSE_CACHE", cache)
     monkeypatch.setattr(gemini_proxy, "GEMINI_API_KEY", "vertex-key")
     monkeypatch.setattr(gemini_proxy, "GEMINI_SDK_URL", "https://vertex.test")
-    monkeypatch.setattr(gemini_proxy, "XCODEBEST_API_KEY", "")
     monkeypatch.setattr(gemini_proxy, "SKYWALK_GEMINI_API_KEY", "")
     monkeypatch.setattr(gemini_proxy, "DEFAULT_LLM_PROVIDER", "vertex_ai")
     monkeypatch.setattr(gemini_proxy.sessions, "build_log_filepath", lambda *_a, **_k: ("x", "t"))

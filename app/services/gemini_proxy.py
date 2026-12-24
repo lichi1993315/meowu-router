@@ -18,8 +18,6 @@ from app.core.config import (
     SKYWALK_GEMINI_API_KEY,
     SKYWALK_GEMINI_BASE_URL,
     TEXT_RELAY_TIMEOUT_SECONDS,
-    XCODEBEST_API_KEY,
-    XCODEBEST_BASE_URL,
 )
 from app.core.logging import log
 from app.services import response_cache, sessions
@@ -321,17 +319,12 @@ def _resolve_litellm_transport(
 
 
 def _server_text_relay(provider: str, api_base: str | None) -> dict[str, str] | None:
-    """Pick the relay for server-credential Gemini text chat, if one is configured.
+    """选择服务端托管密钥的 Gemini 文本中继（已配置 Skywalk 时优先走 Skywalk，超时或失败回退 Vertex）。
 
-    xcodebest (OpenAI-compatible) wins over Skywalk (Gemini-native). A
-    client-supplied api_base keeps its own route. LiteLLM caches its httpx
-    client per provider, so relay connections are kept alive across calls.
+    客户端自带 api_base 或非 Gemini/Vertex 渠道保持各自路由不经过中继。
     """
     if provider not in {"gemini", "vertex_ai"} or api_base:
         return None
-    if XCODEBEST_API_KEY:
-        return {"name": "xcodebest", "protocol": "openai",
-                "api_key": XCODEBEST_API_KEY, "api_base": XCODEBEST_BASE_URL}
     if SKYWALK_GEMINI_API_KEY:
         return {"name": "skywalk", "protocol": "gemini",
                 "api_key": SKYWALK_GEMINI_API_KEY, "api_base": SKYWALK_GEMINI_BASE_URL}
@@ -353,9 +346,6 @@ def _relay_litellm_kwargs(
         api_base=relay["api_base"],
         api_version=api_version,
     )
-    if relay["protocol"] == "openai" and kwargs.get("tools"):
-        # The relay forwards to Gemini, which rejects some JSON-schema keywords.
-        kwargs["tools"] = _sanitize_openai_tools_for_gemini(kwargs["tools"])
     kwargs["timeout"] = TEXT_RELAY_TIMEOUT_SECONDS
     return kwargs
 
@@ -481,6 +471,86 @@ def _redact_secret_text(text: str, secret: str | None) -> str:
     return text.replace(secret, "[REDACTED]")
 
 
+# 匹配仅支持 thinkingLevel（不支持 thinkingBudget）的 Gemini 3+/4+/Helium 等新一代模型名
+_THINKING_LEVEL_GEMINI_RE = re.compile(
+    r"(?:^|/)gemini-(?:[3-9](?:[.\-]|$)|helium|hydrogen|neon|carbon)",
+    re.I,
+)
+# 匹配经 Vertex AI 实测确认支持 minimal / medium 两档 thinkingLevel 的模型（注意 gemini-3.8-flash 最低为 low）
+_MINIMAL_AND_MEDIUM_THINKING_LEVEL_RE = re.compile(
+    r"(?:^|/)(?:gemini-helium|gemini-3-flash|gemini-3\.1-flash|gemini-3\.5-flash-lite)",
+    re.I,
+)
+_LITELLM_THINKING_COMPAT_PATCHED = False
+
+
+def _is_thinking_level_gemini_model(model: str | None) -> bool:
+    """判断模型是否属于使用 thinkingLevel（禁止 thinkingBudget）的新一代 Gemini 模型。"""
+    if not model:
+        return False
+    return bool(_THINKING_LEVEL_GEMINI_RE.search(str(model)))
+
+
+def _supports_minimal_and_medium_thinking_level(model: str | None) -> bool:
+    """判断模型在 Vertex AI 上是否原生支持 minimal 与 medium 档位的 thinkingLevel。"""
+    if not model:
+        return False
+    return bool(_MINIMAL_AND_MEDIUM_THINKING_LEVEL_RE.search(str(model)))
+
+
+def _ensure_litellm_gemini_thinking_compat() -> None:
+    """幂等修补 LiteLLM 的 Gemini thinkingLevel 识别规则。
+
+    LiteLLM 1.83 仅按 `"gemini-3" in model` 判断是否走 thinkingLevel，导致 `gemini-helium`
+    及未来 Gemini 4+ 模型被错误转换成 `thinkingBudget`，在 Vertex AI 兜底时直接 400 报错；
+    同时对已验证支持 minimal/medium 的模型（如 `gemini-helium`、`gemini-3.5-flash-lite`）
+    保留精确档位映射，而不改变 `gemini-3.8-flash`（Vertex 不支持 minimal）原有的安全降级逻辑。
+    """
+    global _LITELLM_THINKING_COMPAT_PATCHED
+    if _LITELLM_THINKING_COMPAT_PATCHED:
+        return
+    try:
+        from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
+            VertexGeminiConfig,
+        )
+    except ImportError:
+        return
+
+    orig_is_gemini_3 = VertexGeminiConfig._is_gemini_3_or_newer
+    orig_map_level = VertexGeminiConfig._map_reasoning_effort_to_thinking_level
+
+    @staticmethod
+    def _patched_is_gemini_3_or_newer(model: str) -> bool:
+        if orig_is_gemini_3(model):
+            return True
+        return _is_thinking_level_gemini_model(model)
+
+    @staticmethod
+    def _patched_map_reasoning_effort_to_thinking_level(
+        reasoning_effort: str,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        if _supports_minimal_and_medium_thinking_level(model):
+            effort = str(reasoning_effort).lower()
+            if effort == "minimal":
+                return {"thinkingLevel": "minimal", "includeThoughts": True}
+            if effort == "low":
+                return {"thinkingLevel": "low", "includeThoughts": True}
+            if effort == "medium":
+                return {"thinkingLevel": "medium", "includeThoughts": True}
+            if effort == "high":
+                return {"thinkingLevel": "high", "includeThoughts": True}
+            if effort in {"none", "disable"}:
+                return {"thinkingLevel": "minimal", "includeThoughts": False}
+        return orig_map_level(reasoning_effort, model)
+
+    VertexGeminiConfig._is_gemini_3_or_newer = _patched_is_gemini_3_or_newer
+    VertexGeminiConfig._map_reasoning_effort_to_thinking_level = (
+        _patched_map_reasoning_effort_to_thinking_level
+    )
+    _LITELLM_THINKING_COMPAT_PATCHED = True
+
+
 async def _call_litellm_chat_completion(kwargs: dict[str, Any]) -> dict[str, Any]:
     try:
         from litellm import acompletion
@@ -490,6 +560,7 @@ async def _call_litellm_chat_completion(kwargs: dict[str, Any]) -> dict[str, Any
             detail="litellm is not installed. Rebuild router-api after installing requirements.",
         ) from exc
 
+    _ensure_litellm_gemini_thinking_compat()
     response = await acompletion(**kwargs)
     return _jsonable_response(response)
 
